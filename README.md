@@ -157,9 +157,11 @@ in `nix flake check`).
 - The app, build files and docs are licensed under the
   [GNU General Public License v3.0 only](LICENSES/GPL-3.0-only.txt), like
   pressbox itself.
+
 - The app icon (`assets/app-icon.svg` and the adaptive icon layers drawn from
   it) is licensed under
   [Creative Commons Attribution-ShareAlike 4.0](LICENSES/CC-BY-SA-4.0.txt).
+
 - The Gradle wrapper is Gradle's, under the
   [Apache License 2.0](LICENSES/Apache-2.0.txt).
 
