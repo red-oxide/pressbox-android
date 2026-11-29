@@ -6,10 +6,8 @@
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
-    devfmt = {
-      url = "github:red-oxide/devfmt";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
+    # devfmt has no flake inputs (it pins with tack), so nothing to follow.
+    devfmt.url = "github:red-oxide/devfmt";
   };
 
   outputs =
