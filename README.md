@@ -122,7 +122,12 @@ just           # list the recipes
 just fmt       # ktfmt and the other formatters (devfmt's treefmt setup)
 just lint      # Android lint
 just verify    # check formatting, then nix flake check (formatting, reuse lint)
+just update    # relock the Nix pins (tack)
 ```
+
+Nix inputs are pinned with [tack](https://github.com/manic-systems/tack) in
+`.tack/pins.toml`, not flake inputs, so there is no `flake.lock`. The
+`update-pins` workflow relocks them daily and opens a PR.
 
 | File | What it does |
 | ------------------- | ------------------------------------------------------- |
@@ -152,11 +157,16 @@ in `nix flake check`).
 - The app, build files and docs are licensed under the
   [GNU General Public License v3.0 only](LICENSES/GPL-3.0-only.txt), like
   pressbox itself.
+
 - The app icon (`assets/app-icon.svg` and the adaptive icon layers drawn from
   it) is licensed under
   [Creative Commons Attribution-ShareAlike 4.0](LICENSES/CC-BY-SA-4.0.txt).
+
 - The Gradle wrapper is Gradle's, under the
   [Apache License 2.0](LICENSES/Apache-2.0.txt).
+
+- tack's vendored resolver (`.tack/default.nix`) is tack's, under the
+  [European Union Public Licence 1.2](LICENSES/EUPL-1.2.txt).
 
 ### Name and logo
 

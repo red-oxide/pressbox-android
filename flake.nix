@@ -4,14 +4,23 @@
 {
   description = "pressbox-android: the Android app for the pressbox feed reader";
 
-  inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
-    # devfmt has no flake inputs (it pins with tack), so nothing to follow.
-    devfmt.url = "github:red-oxide/devfmt";
-  };
-
+  # Inputs are pinned with tack in ./.tack (pins.toml, locked by
+  # `tack update`), not here, so there is no flake.lock.
   outputs =
-    inputs:
+    { self, ... }@args:
+    let
+      pins = (import ./.tack) { overrides = args.tackOverrides or { }; };
+      # Drop tack's own attrs so flake-parts only sees real inputs.
+      inputs =
+        removeAttrs pins [
+          "_meta"
+          "_patched"
+          "__functor"
+        ]
+        // {
+          inherit self;
+        };
+    in
     inputs.devfmt.lib.mkFlake { inherit inputs; } {
       imports = [
         (inputs.devfmt.lib.importTree ./nix)

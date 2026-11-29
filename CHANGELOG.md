@@ -53,5 +53,9 @@ The first version, matching pressbox-darwin (then pressbox-ios).
 - Licensed under GPL-3.0-only, like pressbox (the icon stays CC-BY-SA-4.0).
 - Birdland colors: Birdland in dark mode, Birdland Light in light mode, and the
   pressbox icon as an adaptive icon with a themed (monochrome) layer.
+- Nix inputs are pinned with [tack](https://github.com/manic-systems/tack) in
+  `.tack/` instead of flake inputs, and `flake.lock` is gone. A daily
+  `update-pins` workflow (`tack update`) replaces `update-flake-lock`, and
+  `just update-input` relocks single pins.
 
 [26.0.0]: https://github.com/red-oxide/pressbox-android/releases/tag/v26.0.0
