@@ -127,7 +127,7 @@ just update    # relock the Nix pins (tack)
 
 Nix inputs are pinned with [tack](https://github.com/manic-systems/tack) in
 `.tack/pins.toml`, not flake inputs, so there is no `flake.lock`. The
-`update-pins` workflow relocks them daily and opens a PR.
+`update-pins` workflow relocks them daily and commits the new lock to master.
 
 | File | What it does |
 | ------------------- | ------------------------------------------------------- |
