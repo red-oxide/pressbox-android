@@ -201,6 +201,22 @@ A release sets `versionName` in `app/build.gradle.kts` to it and `versionCode`
 to the same as digits, with MINOR and PATCH as three each (26000000 for 26.0.0,
 26001002 for 26.1.2), and is tagged `vYY.MINOR.PATCH`.
 
+### Screenshots
+
+`nix develop .#emulator` is the same shell with the Android emulator, which
+needs KVM and downloads several GB the first time. In it:
+
+```sh
+just emulator             # start it, creating it the first time
+just install              # in a second shell: the app, onto the emulator
+just screenshots          # each screen of the store listing, as you open it
+just screenshots article  # or only what is open now, as article-*.png
+```
+
+Pair the app with a server whose feeds can be public. The pictures go to
+`screenshots/`, each in light and in dark, at 1080×1920 and with a clean status
+bar. If the emulator's window is black, use `just emulator -gpu swiftshader`.
+
 ## License
 
 pressbox-android is [REUSE](https://reuse.software) compliant; every file states

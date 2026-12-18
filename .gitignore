@@ -8,6 +8,7 @@ local.properties
 .idea/
 .kotlin/
 captures/
+/screenshots/
 *.keystore
 *.jks
 result

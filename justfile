@@ -18,6 +18,14 @@ build:
 install:
     ./gradlew installDebug
 
+# Start the emulator (in `nix develop .#emulator`); `just emulator -gpu swiftshader` draws on the CPU
+emulator *args:
+    scripts/emulator.sh {{ args }}
+
+# Screenshot the emulator in light and dark: the store's screens one by one, or the open one under a name
+screenshots *names:
+    scripts/screenshots.sh {{ names }}
+
 # Build a release APK (unsigned unless signing is configured)
 release:
     ./gradlew assembleRelease
