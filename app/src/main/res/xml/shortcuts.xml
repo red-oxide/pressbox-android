@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+  <shortcut android:shortcutId="play_pause" android:enabled="true" android:icon="@drawable/ic_shortcut_play_pause" android:shortcutShortLabel="@string/play_pause">
+    <intent android:action="org.red_oxide.pressbox.PLAY_PAUSE" android:targetPackage="org.red_oxide.pressbox" android:targetClass="org.red_oxide.pressbox.ControlActivity"/>
+  </shortcut>
+  <shortcut android:shortcutId="skip_forward" android:enabled="true" android:icon="@drawable/ic_shortcut_forward" android:shortcutShortLabel="@string/skip_forward">
+    <intent android:action="org.red_oxide.pressbox.SKIP_FORWARD" android:targetPackage="org.red_oxide.pressbox" android:targetClass="org.red_oxide.pressbox.ControlActivity"/>
+  </shortcut>
+  <shortcut android:shortcutId="skip_back" android:enabled="true" android:icon="@drawable/ic_shortcut_back" android:shortcutShortLabel="@string/skip_back">
+    <intent android:action="org.red_oxide.pressbox.SKIP_BACK" android:targetPackage="org.red_oxide.pressbox" android:targetClass="org.red_oxide.pressbox.ControlActivity"/>
+  </shortcut>
+</shortcuts>

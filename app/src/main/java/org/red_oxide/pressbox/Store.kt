@@ -3,32 +3,69 @@
 
 package org.red_oxide.pressbox
 
-import android.app.Application
-import android.content.ComponentName
 import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.core.content.ContextCompat
 import androidx.core.content.edit
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
-import androidx.media3.common.C
-import androidx.media3.common.MediaItem
-import androidx.media3.common.Player
-import androidx.media3.session.MediaController
-import androidx.media3.session.SessionToken
+import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/** App state shared by every screen. */
-class Store(app: Application) : AndroidViewModel(app) {
-  private val context: Context
-    get() = getApplication()
+/** Something just done that the Undo toast can take back. */
+data class Undoable(val kind: Kind, val message: String, val id: UUID = UUID.randomUUID()) {
+  enum class Kind {
+    /** Mark all as read (see [PendingMarkAll]). */
+    MarkAll,
+    /** Items marked read as they scrolled off the top of the list. */
+    Scrolled,
+  }
+}
 
-  private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
+/**
+ * Mark all as read, done here but not sent yet: it waits until the toast goes, so Undo needs
+ * nothing from the server (which can't mark a feed unread again). What the lists showed before, to
+ * put back on Undo.
+ */
+private class PendingMarkAll(
+    val source: Source,
+    /** Which kind of the list's items, as for item lists: `null` for both. */
+    val media: Boolean?,
+    /** The feeds as they were before. */
+    val before: Map<String, Feed>,
+    /** The items in the lists that were unread. */
+    val items: Set<Long>,
+    val queue: List<Item>?,
+    val latestUnread: List<Item>,
+)
+
+/** A haptic confirming something the user did, played by [App]. Each is new, so two play twice. */
+class Feedback(val kind: Kind) {
+  enum class Kind {
+    /** Read or unread, starred or not: a light tick. */
+    Toggle,
+    /** Added to Up Next. */
+    Added,
+    /** Mark all as read. */
+    Done,
+    Undo,
+  }
+}
+
+/** App state shared by every screen, and by what runs without one. Used from the main thread. */
+class Store(
+    app: Context,
+    private val tokens: Tokens = TokenStore,
+    /** Outlives the screens, so a change being sent isn't lost when they go. */
+    val scope: CoroutineScope = MainScope(),
+) {
+  private val context = app.applicationContext
+  private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
   var feeds by mutableStateOf(listOf<Feed>())
     private set
@@ -46,6 +83,16 @@ class Store(app: Application) : AndroidViewModel(app) {
   var unreadOnly by mutableStateOf(true)
     private set
 
+  /** News, podcasts or both, chosen on the feed list. */
+  var shows by
+      mutableStateOf(
+          Shows(
+              news = prefs.getBoolean("showNews", true),
+              podcasts = prefs.getBoolean("showPodcasts", true),
+          )
+      )
+    private set
+
   /** Active full-text search; searches include read items. */
   var search by mutableStateOf<String?>(null)
     private set
@@ -53,6 +100,9 @@ class Store(app: Application) : AndroidViewModel(app) {
   /** Where the next page of [items] starts, if there is one. */
   private var nextPage: NextPage? = null
   private var loadingMore = false
+
+  /** Counts the loads of [items], so a slow one can't replace a later one's. */
+  private var loads = 0
 
   var isLoading by mutableStateOf(false)
     private set
@@ -63,12 +113,32 @@ class Store(app: Application) : AndroidViewModel(app) {
   var isOffline by mutableStateOf(false)
     private set
 
+  /** When the server last answered a request, in milliseconds. */
+  var lastContact by mutableStateOf<Long?>(null)
+    private set
+
+  /**
+   * Why the server can't be used, though it can be reached: it rejected this device's token, failed
+   * with a server error, or couldn't be connected to securely. `null` when it is fine or not known.
+   */
+  var serverProblem by mutableStateOf<String?>(null)
+    private set
+
   /** Full articles opened or prefetched, for offline reading. */
   private var articles: Map<Long, Item> = emptyMap()
+
+  /** Changes the server hasn't had yet. */
+  var outbox by mutableStateOf(Outbox())
+    private set
+
+  private var isFlushing = false
 
   /** The episodes to play next, in order, as the server keeps them; `null` if it has no queue. */
   var queue by mutableStateOf<List<Item>?>(null)
     private set
+
+  /** The newest unread items in any feed, for the widget. */
+  private var latestUnread: List<Item> = emptyList()
 
   // Pairing in progress: the code to show the user.
   var pairCode by mutableStateOf<String?>(null)
@@ -94,7 +164,7 @@ class Store(app: Application) : AndroidViewModel(app) {
   var server by mutableStateOf(prefs.getString("server", "") ?: "")
     private set
 
-  var token by mutableStateOf(TokenStore.token(app) ?: "")
+  var token by mutableStateOf(tokens.token(context) ?: "")
     private set
 
   var lockEnabled by mutableStateOf(prefs.getBoolean("lockEnabled", false))
@@ -104,87 +174,128 @@ class Store(app: Application) : AndroidViewModel(app) {
   var notifyUnread by mutableStateOf(prefs.getBoolean(Unread.PREF, false))
     private set
 
+  /** Android shows the count: notifications are allowed for pressbox and for its channel. */
+  var notifyAllowed by mutableStateOf(true)
+    private set
+
   /** Mark items read as they scroll off the top of the list. */
   var markReadOnScroll by mutableStateOf(prefs.getBoolean("markReadOnScroll", false))
     private set
 
-  // Podcasts: the episode playing in [PlaybackService], as its media controller reports it.
-
-  /** The episode playing or paused; `null` when stopped. */
-  var nowPlaying by mutableStateOf<Item?>(null)
+  /** The last action to confirm with a haptic. */
+  var feedback by mutableStateOf<Feedback?>(null)
     private set
 
-  var playingVideo by mutableStateOf(false)
+  /** What the Undo toast offers, while it shows. */
+  var undoable by mutableStateOf<Undoable?>(null)
     private set
 
-  var isPlaying by mutableStateOf(false)
-    private set
+  private var undoTimer: Job? = null
 
-  /** Seconds into the episode. */
-  var position by mutableStateOf(0.0)
-    private set
+  /** Items marked read by scrolling since the toast last went: Undo marks them unread again. */
+  private var scrolledRead: List<Long> = emptyList()
+  private var pendingMarkAll: PendingMarkAll? = null
 
-  /** Seconds, once known. */
-  var duration by mutableStateOf<Double?>(null)
-    private set
+  private var widgetUpdate: Job? = null
 
-  var speed by mutableStateOf(1f)
-    private set
+  val downloads = Downloads(context, scope)
 
-  /** The playing episode's chapters. */
-  var chapters by mutableStateOf(listOf<Chapter>())
-    private set
-
-  /** The full player is showing. */
-  var showPlayer by mutableStateOf(false)
-
-  /** Talks to [PlaybackService]; also the player the video view draws. */
-  var controller by mutableStateOf<MediaController?>(null)
-    private set
+  /** Plays podcast episodes. */
+  val playback = Playback(context, this)
 
   init {
     isLocked = lockEnabled
-    Cache.load(app)?.let {
-      feeds = it.feeds
-      items = it.items
-      articles = it.articles
-      queue = it.queue
+    outbox = Cache.loadOutbox(context)
+    Cache.load(context)?.let { snapshot ->
+      feeds = snapshot.feeds
+      items = snapshot.items.map(outbox::applyTo)
+      articles = snapshot.articles.mapValues { outbox.applyTo(it.value) }
+      queue = snapshot.queue?.map(outbox::applyTo)
     }
     if (!isConfigured) showSettings = true
-    connectPlayer()
   }
 
   val isConfigured: Boolean
     get() = server.isNotBlank() && token.isNotEmpty()
 
+  /** Every unread item, news and podcasts alike: the notification's and the widget's count. */
   val totalUnread: Int
     get() = feeds.filter { !it.isArchived }.sumOf { it.unread }
 
-  /** Tags of the feeds in the server's config, sorted. */
+  /** The server counts episodes, so the lists can offer news, podcasts or both. */
+  val canFilterKinds: Boolean
+    get() = feeds.any { it.countsEpisodes }
+
+  /** The `media` filter for item lists, from [shows]. */
+  private val media: Boolean?
+    get() = if (canFilterKinds) shows.media else null
+
+  /** Feeds in the server's config with items of the kinds shown. */
+  val shownFeeds: List<Feed>
+    get() = feeds.filter { !it.isArchived && it.isShown(shows) }
+
+  /** Tags of the feeds shown, sorted. */
   val tags: List<String>
-    get() = feeds.filter { !it.isArchived }.flatMap { it.tags }.toSortedSet().toList()
+    get() = shownFeeds.flatMap { it.tags }.toSortedSet().toList()
 
-  /** Feeds in the server's config with this tag. */
-  fun feedsTagged(tag: String): List<Feed> = feeds.filter { !it.isArchived && tag in it.tags }
+  /** Feeds shown with this tag. */
+  fun feedsTagged(tag: String): List<Feed> = shownFeeds.filter { tag in it.tags }
 
-  fun unread(tagged: String): Int = feedsTagged(tagged).sumOf { it.unread }
+  /**
+   * Unread items in a list, of the kinds shown; Mark all as read marks these. Not known for
+   * Starred, which has no Mark all as read.
+   */
+  fun unread(source: Source): Int = targets(source).sumOf { it.unread(shows) }
+
+  /** The feeds a list spans. */
+  private fun targets(source: Source): List<Feed> =
+      when (source) {
+        Source.All -> shownFeeds
+        Source.Starred -> emptyList()
+        is Source.OfFeed -> feeds.filter { it.id == source.id }
+        is Source.Tagged -> feedsTagged(source.tag)
+      }
 
   private val api: ApiClient
     get() = ApiClient(server, token)
 
   fun title(source: Source): String =
       when (source) {
-        Source.All -> "All items"
+        Source.All ->
+            when (media) {
+              true -> "All podcasts"
+              false -> "All news"
+              null -> "All items"
+            }
         Source.Starred -> "Starred"
-        Source.UpNext -> "Up Next"
         is Source.OfFeed -> feedTitle(source.id)
         is Source.Tagged -> source.tag
       }
 
-  fun feedTitle(id: String): String = feeds.firstOrNull { it.id == id }?.title ?: id
+  fun feed(id: String): Feed? = feeds.firstOrNull { it.id == id }
+
+  fun feedTitle(id: String): String = feed(id)?.title ?: id
+
+  /** An item's artwork: the episode's own, else its feed's. */
+  fun artwork(item: Item): String? = item.media?.image ?: feed(item.feedId)?.image
 
   fun item(id: Long): Item? =
       items.firstOrNull { it.id == id } ?: articles[id] ?: queue?.firstOrNull { it.id == id }
+
+  /** An item, from the server if no list here has it; `null` if it can't be had. */
+  suspend fun fetch(id: Long): Item? {
+    item(id)?.let {
+      return it
+    }
+    run { articles = articles + (id to outbox.applyTo(api.item(id))) }
+    return item(id)
+  }
+
+  fun haptic(kind: Feedback.Kind) {
+    feedback = Feedback(kind)
+  }
+
+  // Talking to the server
 
   /** Runs a request, showing any error instead of throwing it. */
   private suspend fun run(body: suspend () -> Unit) {
@@ -192,67 +303,191 @@ class Store(app: Application) : AndroidViewModel(app) {
       body()
       errorMessage = null
       isOffline = false
+      reached()
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       if (e.isOffline()) {
         isOffline = true
         errorMessage = null
+        serverProblem = null
       } else {
         errorMessage = e.message ?: e.toString()
+        failed(e)
       }
     }
   }
 
-  private fun saveCache() {
-    Cache.save(context, viewModelScope, Snapshot(feeds, items, articles, queue))
+  /** A request went through: the server is connected. */
+  private fun reached() {
+    lastContact = System.currentTimeMillis()
+    serverProblem = null
   }
 
-  private fun launch(body: suspend () -> Unit) {
-    viewModelScope.launch { body() }
+  /**
+   * What a failed request says about the connection. Most HTTP errors (an item the server no longer
+   * has, a request only admins may make) are about the request: the server answered, so it is
+   * connected.
+   */
+  private fun failed(error: Exception) {
+    isOffline = false
+    val message = error.message ?: error.toString()
+    when {
+      error is ApiException.Status && error.code >= 500 -> {
+        lastContact = System.currentTimeMillis()
+        serverProblem = message
+      }
+      error is ApiException.Unauthorized ||
+          error is ApiException.InvalidServer ||
+          error is ApiException.NotConfigured -> serverProblem = message
+      error is ApiException || error is kotlinx.serialization.SerializationException -> reached()
+      // A TLS failure and the like.
+      else -> serverProblem = message
+    }
   }
+
+  /** Asks the server who this device is, to show whether it is connected (Settings). */
+  suspend fun checkConnection() {
+    if (isConfigured) run { me = api.me() }
+  }
+
+  /**
+   * Sends a change to the server, or keeps it in the outbox to send later if the server can't be
+   * reached. Returns false only if the server refused it. Goes on if the caller is cancelled.
+   */
+  suspend fun send(change: Change): Boolean = scope.async { submit(change) }.await()
+
+  private suspend fun submit(change: Change): Boolean {
+    // While the outbox is being sent, queue behind it, so an older change to the same item can't
+    // reach the server after this one.
+    if (isFlushing) {
+      keep(outbox.with(change))
+      return true
+    }
+    // Kept on disk until the server has it: Android may end the app before then.
+    keep(outbox.with(change))
+    try {
+      api.submit(change)
+      errorMessage = null
+      isOffline = false
+      reached()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      if (e.isOffline()) isOffline = true else failed(e)
+      if (e.isWorthRetrying()) return true
+      errorMessage = e.message ?: e.toString()
+      keep(outbox.without(change))
+      return false
+    }
+    keep(outbox.without(change))
+    return true
+  }
+
+  private fun keep(new: Outbox) {
+    if (new == outbox) return
+    outbox = new
+    Cache.saveOutbox(context, scope, new)
+  }
+
+  /**
+   * Sends the changes kept while offline, before anything is loaded so the server's unread counts
+   * include them. Stops if the server still can't be reached. A change the server refuses (an item
+   * it no longer has, say) is dropped, since sending it again won't help.
+   */
+  private suspend fun flushOutbox() {
+    if (outbox.isEmpty || isFlushing) return
+    isFlushing = true
+    try {
+      // One at a time, taking the next from the outbox each round, so changes made meanwhile are
+      // sent too.
+      while (true) {
+        val change = outbox.changes.firstOrNull() ?: break
+        try {
+          api.submit(change)
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          if (e.isWorthRetrying()) break
+        }
+        keep(outbox.without(change))
+      }
+    } finally {
+      isFlushing = false
+    }
+  }
+
+  private fun saveCache() {
+    Cache.save(context, scope, Snapshot(feeds, items, articles, queue))
+  }
+
+  private fun launch(body: suspend () -> Unit) = scope.launch { body() }
 
   fun reloadAsync() = launch { reload() }
 
-  suspend fun reload() {
+  /** Loads everything again. With [prefetch], also articles to read offline. */
+  suspend fun reload(prefetch: Boolean = true) {
     if (!isConfigured) {
       errorMessage = ApiException.NotConfigured().message
       return
     }
     isLoading = true
     try {
+      // First, so the server's counts and items have it.
+      commitMarkAll(thenReload = false)
+      flushOutbox()
       run {
         feeds = api.feeds()
-        queue = api.queue()
-        syncNext()
         loadItems()
+        loadQueue()
+        latestUnread = api.items(Source.All, unreadOnly = true, limit = 8).items
         if (me == null) me = api.me()
         // Older servers don't have the endpoint; that's not an error.
-        if (serverVersion == null) serverVersion = runCatching { api.version() }.getOrNull()
+        if (serverVersion == null) serverVersion = quietly { api.version() }
       }
     } finally {
       isLoading = false
     }
     updateUnread()
     saveCache()
-    prefetchUnread()
+    quietly { api.unreadEpisodes(limit = 50) }
+        ?.let { downloads.sync(it, playing = playback.item?.id, api = api) }
+    if (prefetch) prefetchUnread()
   }
 
-  /** The item list is Up Next (not a search from it). */
-  val showingQueue: Boolean
-    get() = source == Source.UpNext && search == null
+  /** The result of a request whose failure has no one to tell, or `null`. */
+  private suspend fun <T> quietly(body: suspend () -> T): T? =
+      try {
+        body()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        null
+      }
 
   private suspend fun loadItems() {
     val source = source ?: return
-    if (showingQueue) {
-      queue = api.queue()
-      items = queue.orEmpty()
-      nextPage = null
-      return
-    }
-    val page = api.items(source, unreadOnly, search)
-    items = page.items
+    // A Mark all as read still waiting out its toast goes to the server first, so the items come
+    // back read.
+    commitMarkAll(thenReload = false)
+    loads += 1
+    val load = loads
+    val page = api.items(source, unreadOnly, search, media)
+    if (load != loads) return
+    items = page.items.map(outbox::applyTo)
     nextPage = page.next
+  }
+
+  /** The queue as the server has it, unless a change to it here is still to be sent. */
+  private suspend fun loadQueue() {
+    val loaded = api.queue()
+    if (outbox.queue == null) queue = loaded?.map(outbox::applyTo)
+    playback.syncNext()
+  }
+
+  /** For [PlaybackService], which may play on for hours with no screen to reload anything. */
+  suspend fun refreshQueue() {
+    quietly { loadQueue() }
   }
 
   fun select(source: Source?) {
@@ -261,6 +496,7 @@ class Store(app: Application) : AndroidViewModel(app) {
     search = null
     items = emptyList()
     nextPage = null
+    loads += 1
     if (source != null) launch { run { loadItems() } }
   }
 
@@ -269,24 +505,49 @@ class Store(app: Application) : AndroidViewModel(app) {
     run { loadItems() }
   }
 
+  /** Shows news, podcasts or both. A list with nothing left to show goes back to all items. */
+  fun updateShows(value: Shows) {
+    if (value == shows) return
+    shows = value
+    prefs.edit {
+      putBoolean("showNews", value.news)
+      putBoolean("showPodcasts", value.podcasts)
+    }
+    val source = source ?: return
+    val empty =
+        when (source) {
+          is Source.OfFeed -> feed(source.id)?.isShown(value) == false
+          is Source.Tagged -> feedsTagged(source.tag).isEmpty()
+          else -> false
+        }
+    if (empty) select(Source.All) else launch { run { loadItems() } }
+  }
+
   fun updateSearch(text: String?) = launch {
     search = text?.trim()?.ifEmpty { null }
     run { loadItems() }
   }
 
-  /** Loads the next page when [index] is among the last few rows. */
+  /** Loads the next page when [index] is among the last few items. */
   fun loadMoreIfNeeded(index: Int) {
     val next = nextPage ?: return
     val source = source ?: return
     if (loadingMore || index < items.size - 5) return
     loadingMore = true
+    val load = loads
     launch {
-      run {
-        val page = api.items(source, unreadOnly, search, after = next)
-        items = items + page.items
-        nextPage = page.next
+      try {
+        run {
+          val page = api.items(source, unreadOnly, search, media, after = next)
+          if (load == loads) {
+            val have = items.map { it.id }.toSet()
+            items = items + page.items.filter { it.id !in have }.map(outbox::applyTo)
+            nextPage = page.next
+          }
+        }
+      } finally {
+        loadingMore = false
       }
-      loadingMore = false
     }
   }
 
@@ -297,16 +558,22 @@ class Store(app: Application) : AndroidViewModel(app) {
   suspend fun open(item: Item): Item {
     var full = articles[item.id] ?: item
     run {
-      full = api.item(item.id)
+      full = outbox.applyTo(api.item(item.id))
       articles = articles + (item.id to full)
     }
-    if (full.isEpisode) {
-      saveCache()
-      return full
+    if (!full.isEpisode) {
+      setRead(full, true)
+      full = full.copy(read = true)
     }
-    setRead(full, true)
     saveCache()
-    return full.copy(read = true)
+    return full
+  }
+
+  /** Shows an item a widget opened, fetching it if no list here has it. */
+  suspend fun reveal(id: Long) {
+    if (fetch(id) == null) return
+    if (source == null) select(Source.All)
+    selectedItem = id
   }
 
   /** Downloads the content of unread items not cached yet, so they can be read offline. */
@@ -314,47 +581,206 @@ class Store(app: Application) : AndroidViewModel(app) {
     val missing = items.filter { !it.read && it.id !in articles }.take(30)
     if (missing.isEmpty()) return
     for (item in missing) {
-      val full = runCatching { api.item(item.id) }.getOrNull() ?: break
-      articles = articles + (item.id to full)
+      val full = quietly { api.item(item.id) } ?: break
+      articles = articles + (item.id to outbox.applyTo(full))
     }
     saveCache()
   }
 
+  // Read and starred
+
+  /**
+   * Marks an item read or unread: here at once, and on the server as soon as it can be reached.
+   * Undone if the server refuses it.
+   */
   suspend fun setRead(item: Item, value: Boolean) {
     // The list's copy, which may be newer than the caller's.
     if ((this.item(item.id) ?: item).read == value) return
-    run {
-      api.setRead(item.id, value)
-      update(item.id) { it.copy(read = value) }
-      // As on the server: read items leave Up Next.
-      if (value) leaveQueue(item.id)
-      feeds = feeds.map {
-        if (it.id == item.feedId) it.copy(unread = maxOf(0, it.unread + if (value) -1 else 1))
-        else it
-      }
-    }
-    updateUnread()
+    applyRead(item, value)
+    if (!send(Change.Read(item.id, value))) applyRead(item, !value)
   }
 
   fun setReadAsync(item: Item, value: Boolean) = launch { setRead(item, value) }
 
+  private fun applyRead(item: Item, value: Boolean) {
+    update(item.id) { it.copy(read = value) }
+    if (value) {
+      // As on the server: read items leave Up Next.
+      leaveQueue(item.id)
+      latestUnread = latestUnread.filter { it.id != item.id }
+      if (playback.item?.id != item.id) downloads.remove(item.id)
+    }
+    feeds = feeds.map {
+      if (it.id == item.feedId) it.countUnread(if (value) -1 else 1, item.isEpisode) else it
+    }
+    updateUnread()
+    saveCache()
+  }
+
+  /** Stars or unstars an item, as [setRead] does. */
   fun setStarred(item: Item, value: Boolean) = launch {
-    run {
-      api.setStarred(item.id, value)
-      update(item.id) { it.copy(starred = value) }
+    update(item.id) { it.copy(starred = value) }
+    saveCache()
+    if (!send(Change.Starred(item.id, value))) {
+      update(item.id) { it.copy(starred = !value) }
+      saveCache()
     }
   }
 
-  fun markAllRead() = launch {
-    val targets =
-        when (val source = source) {
-          is Source.OfFeed -> listOf(source.id)
-          is Source.Tagged -> feedsTagged(source.tag).filter { it.unread > 0 }.map { it.id }
-          Source.All -> feeds.filter { it.unread > 0 }.map { it.id }
-          else -> return@launch
+  private fun update(id: Long, change: (Item) -> Item) {
+    items = items.map { if (it.id == id) change(it) else it }
+    queue = queue?.map { if (it.id == id) change(it) else it }
+    articles[id]?.let { articles = articles + (id to change(it)) }
+  }
+
+  // Mark all as read
+
+  /**
+   * Marks every item in the list read: here at once, with Undo, and on the server once the toast
+   * goes ([commitMarkAll]), or before anything else is loaded.
+   */
+  suspend fun markAllRead() {
+    val source = source ?: return
+    if (targets(source).none { it.unread(shows) > 0 }) return
+    // An earlier one, still waiting, goes first.
+    commitMarkAll(thenReload = false)
+    val marked = targets(source).filter { it.unread(shows) > 0 }.associateBy { it.id }
+    val count = marked.values.sumOf { it.unread(shows) }
+    val media = media
+    // Of a kind shown, in a feed being marked.
+    val affected = { item: Item ->
+      item.feedId in marked && (media == null || media == item.isEpisode)
+    }
+    val unread = items.filter { !it.read && affected(it) }.map { it.id }.toSet()
+    pendingMarkAll = PendingMarkAll(source, media, marked, unread, queue, latestUnread)
+    feeds = feeds.map { if (it.id in marked) it.allRead(media) else it }
+    items = items.map { if (it.id in unread) it.copy(read = true) else it }
+    articles = articles.mapValues { (id, item) ->
+      if (id in unread) item.copy(read = true) else item
+    }
+    // As on the server: read items leave Up Next.
+    queue = queue?.filterNot(affected)
+    latestUnread = latestUnread.filterNot(affected)
+    playback.syncNext()
+    updateUnread()
+    saveCache()
+    offerUndo(Undoable.Kind.MarkAll, markedRead(count))
+  }
+
+  /**
+   * Sends a Mark all as read that was waiting for its toast to go, then (with [thenReload])
+   * reloads, for the server's counts.
+   */
+  private suspend fun commitMarkAll(thenReload: Boolean = true) {
+    val pending = pendingMarkAll ?: return
+    pendingMarkAll = null
+    if (undoable?.kind == Undoable.Kind.MarkAll) hideUndo()
+    scope
+        .async {
+          run {
+            if (pending.media != null) {
+              // Only news, or only episodes: the list's own filters, in one request.
+              api.markRead(MarkRead(pending.source, pending.media))
+            } else {
+              // Feed by feed, which servers without items/read-all have too.
+              for (id in pending.before.keys) api.markFeedRead(id)
+            }
+          }
         }
-    run { for (id in targets) api.markFeedRead(id) }
-    reload()
+        .await()
+    if (thenReload) reload()
+  }
+
+  /** Undo for Mark all as read, before it was sent: the lists as they were. */
+  private fun cancelMarkAll() {
+    val pending = pendingMarkAll ?: return
+    pendingMarkAll = null
+    feeds = feeds.map { feed ->
+      pending.before[feed.id]?.let {
+        feed.copy(unread = it.unread, unreadEpisodes = it.unreadEpisodes)
+      } ?: feed
+    }
+    items = items.map { if (it.id in pending.items) it.copy(read = false) else it }
+    articles = articles.mapValues { (id, item) ->
+      if (id in pending.items) item.copy(read = false) else item
+    }
+    queue = pending.queue
+    latestUnread = pending.latestUnread
+    playback.syncNext()
+    updateUnread()
+    saveCache()
+  }
+
+  // The Undo toast: a few seconds to take back marking items read in bulk.
+
+  private fun markedRead(count: Int) =
+      if (count == 1) "Marked 1 item as read" else "Marked $count items as read"
+
+  /** Shows the toast, replacing any other: what that one offered stands. */
+  private fun offerUndo(kind: Undoable.Kind, message: String) {
+    undoable?.let { if (it.kind != kind) settle(it.kind) }
+    undoable = Undoable(kind, message)
+    undoTimer?.cancel()
+    undoTimer = scope.launch {
+      delay(UNDO_MS)
+      // This job is done: hiding the toast mustn't cancel what follows.
+      undoTimer = null
+      dismissUndo()
+    }
+  }
+
+  /**
+   * The toast goes without Undo: what it offered stands. Also when the app goes to the background,
+   * where the toast won't be seen.
+   */
+  fun dismissUndo() {
+    val shown = undoable ?: return
+    hideUndo()
+    settle(shown.kind)
+  }
+
+  /** Takes back what the toast offers. */
+  fun undo() {
+    val shown = undoable ?: return
+    hideUndo()
+    haptic(Feedback.Kind.Undo)
+    when (shown.kind) {
+      Undoable.Kind.Scrolled -> {
+        val ids = scrolledRead
+        scrolledRead = emptyList()
+        launch { for (id in ids) item(id)?.let { setRead(it, false) } }
+      }
+      Undoable.Kind.MarkAll -> cancelMarkAll()
+    }
+  }
+
+  /**
+   * Marks items read that scrolled off the top of the list, offering Undo for every one since the
+   * toast last went.
+   */
+  fun markReadScrolledPast(passed: List<Item>) {
+    val unread = passed.filter { !it.read }
+    if (unread.isEmpty()) return
+    launch { for (item in unread) setRead(item, true) }
+    offerScrolledUndo(unread.map { it.id })
+  }
+
+  private fun offerScrolledUndo(ids: List<Long>) {
+    scrolledRead = (scrolledRead + ids).distinct()
+    offerUndo(Undoable.Kind.Scrolled, markedRead(scrolledRead.size))
+  }
+
+  private fun hideUndo() {
+    undoTimer?.cancel()
+    undoTimer = null
+    undoable = null
+  }
+
+  private fun settle(kind: Undoable.Kind) {
+    when (kind) {
+      Undoable.Kind.Scrolled -> scrolledRead = emptyList()
+      Undoable.Kind.MarkAll -> launch { commitMarkAll() }
+    }
   }
 
   fun refreshServer() = launch {
@@ -363,10 +789,70 @@ class Store(app: Application) : AndroidViewModel(app) {
     reload()
   }
 
-  private fun update(id: Long, change: (Item) -> Item) {
-    items = items.map { if (it.id == id) change(it) else it }
-    queue = queue?.map { if (it.id == id) change(it) else it }
-    articles[id]?.let { articles = articles + (id to change(it)) }
+  // Podcasts
+
+  /** Saves where playback stopped, here and on the server. */
+  suspend fun savePosition(id: Long, seconds: Int) {
+    update(id) { it.copy(position = seconds) }
+    send(Change.Position(id, seconds))
+  }
+
+  /** An episode played to the end: read, its position forgotten, and out of Up Next. */
+  suspend fun finished(item: Item) {
+    update(item.id) { it.copy(position = 0) }
+    val current = this.item(item.id) ?: item
+    val queued = isQueued(item)
+    if (!current.read) applyRead(current, true) else leaveQueue(item.id)
+    if (playback.item?.id != item.id) downloads.remove(item.id)
+    updateWidgets()
+    send(Change.Position(item.id, 0))
+    send(Change.Read(item.id, true))
+    // Already read (played again), marking it read changed nothing on the server.
+    if (current.read && queued) send(Change.Queue(queue.orEmpty().map { it.id }))
+  }
+
+  suspend fun chapters(id: Long): List<Chapter> = quietly { api.chapters(id) }.orEmpty()
+
+  suspend fun transcript(item: Item): Transcript? {
+    var transcript: Transcript? = null
+    run { transcript = api.transcript(item.id) }
+    return transcript
+  }
+
+  // Up Next
+
+  fun isQueued(item: Item): Boolean = queue.orEmpty().any { it.id == item.id }
+
+  /** Adds an episode to Up Next: to play next, or after the rest. Moves it if it is there. */
+  fun enqueue(item: Item, next: Boolean = false) {
+    val rest = queue.orEmpty().filter { it.id != item.id }
+    updateQueue(if (next) listOf(item) + rest else rest + item)
+  }
+
+  fun dequeue(item: Item) = updateQueue(queue.orEmpty().filter { it.id != item.id })
+
+  /**
+   * Replaces Up Next (to reorder it, say): here at once, and on the server as soon as it can be
+   * reached.
+   */
+  fun updateQueue(new: List<Item>) {
+    val old = queue
+    show(new)
+    launch { if (!send(Change.Queue(new.map { it.id }))) show(old) }
+  }
+
+  private fun show(new: List<Item>?) {
+    queue = new
+    playback.syncNext()
+    saveCache()
+    updateWidgets()
+  }
+
+  /** Takes an episode out of Up Next here (the server does so itself). */
+  private fun leaveQueue(id: Long) {
+    if (queue.orEmpty().none { it.id == id }) return
+    queue = queue?.filter { it.id != id }
+    playback.syncNext()
   }
 
   // Pairing
@@ -378,7 +864,7 @@ class Store(app: Application) : AndroidViewModel(app) {
     pairCode = null
     pairStatus = "Contacting the server…"
     val client = ApiClient(server, null)
-    pairJob = viewModelScope.launch {
+    pairJob = scope.launch {
       try {
         val start = client.pairStart(name)
         pairCode = start.code
@@ -392,8 +878,7 @@ class Store(app: Application) : AndroidViewModel(app) {
             me = null
             pairCode = null
             pairStatus = "Paired as ${approved.name}."
-            reload()
-            if (errorMessage == null) showSettings = false
+            signedIn()
             return@launch
           }
         }
@@ -408,6 +893,12 @@ class Store(app: Application) : AndroidViewModel(app) {
     }
   }
 
+  private suspend fun signedIn() {
+    Unread.schedule(context, isConfigured)
+    reload()
+    if (errorMessage == null) showSettings = false
+  }
+
   fun cancelPairing() {
     pairJob?.cancel()
     pairCode = null
@@ -419,8 +910,7 @@ class Store(app: Application) : AndroidViewModel(app) {
     saveServer(newServer)
     saveToken(newToken)
     me = null
-    reload()
-    if (errorMessage == null) showSettings = false
+    signedIn()
   }
 
   /**
@@ -437,19 +927,29 @@ class Store(app: Application) : AndroidViewModel(app) {
   }
 
   fun forget() {
-    controller?.stop()
-    controller?.clearMediaItems()
+    playback.discard()
+    hideUndo()
+    pendingMarkAll = null
+    scrolledRead = emptyList()
     saveToken("")
     me = null
     serverVersion = null
+    lastContact = null
+    serverProblem = null
     feeds = emptyList()
     items = emptyList()
     articles = emptyMap()
     queue = null
+    latestUnread = emptyList()
+    outbox = Outbox()
     source = null
     selectedItem = null
-    Cache.clear(context)
+    loads += 1
+    downloads.removeAll()
+    Cache.clear(context, scope)
+    Unread.schedule(context, isConfigured)
     Unread.cancel(context)
+    updateWidgets()
   }
 
   private fun saveServer(value: String) {
@@ -460,7 +960,7 @@ class Store(app: Application) : AndroidViewModel(app) {
 
   private fun saveToken(value: String) {
     token = value.trim()
-    TokenStore.setToken(context, token)
+    tokens.setToken(context, token)
   }
 
   // Settings
@@ -478,12 +978,18 @@ class Store(app: Application) : AndroidViewModel(app) {
   fun updateNotifyUnread(value: Boolean) {
     notifyUnread = value
     prefs.edit { putBoolean(Unread.PREF, value) }
-    Unread.schedule(context)
     updateUnread()
+  }
+
+  /** Turning notifications off in Android's settings doesn't tell the app, so this looks. */
+  fun checkNotifyAllowed() {
+    notifyAllowed = Unread.isShown(context)
   }
 
   private fun updateUnread() {
     Unread.show(context, if (notifyUnread) totalUnread else 0)
+    checkNotifyAllowed()
+    updateWidgets()
   }
 
   // Lock
@@ -496,281 +1002,39 @@ class Store(app: Application) : AndroidViewModel(app) {
     isLocked = false
   }
 
-  // Podcasts
+  // Widgets
 
-  /** Connects to [PlaybackService], which may already be playing, and follows it. */
-  private fun connectPlayer() {
-    val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
-    val future = MediaController.Builder(context, token).buildAsync()
-    future.addListener(
-        {
-          val connected = runCatching { future.get() }.getOrNull() ?: return@addListener
-          controller = connected
-          connected.addListener(
-              object : Player.Listener {
-                override fun onEvents(player: Player, events: Player.Events) = follow()
+  /** Writes what the widgets show, a moment after the last change: one action can change much. */
+  fun updateWidgets() {
+    widgetUpdate?.cancel()
+    widgetUpdate = scope.launch {
+      delay(300)
+      WidgetStore.save(context, widgetSnapshot())
+    }
+  }
 
-                override fun onPlaybackStateChanged(state: Int) {
-                  if (state == Player.STATE_ENDED) ended()
-                }
-
-                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                  // Played to the end and on to the next in Up Next; the service told the server.
-                  if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
-                    nowPlaying?.let { finishedHere(it) }
-                  }
-                }
-              }
-          )
-          follow()
-          syncNext()
-          // The position moves without events; follow it about once a second.
-          viewModelScope.launch {
-            while (true) {
-              delay(1000)
-              if (nowPlaying != null) follow()
-            }
-          }
-        },
-        ContextCompat.getMainExecutor(context),
+  private fun widgetSnapshot(): WidgetSnapshot {
+    val entry = { item: Item -> WidgetSnapshot.Entry(item.id, item.title, feedTitle(item.feedId)) }
+    // Nothing loaded: the episode last played, which the widget's button resumes.
+    val playing = playback.item ?: playback.lastEpisode?.let { item(it) }
+    return WidgetSnapshot(
+        configured = isConfigured,
+        unread = totalUnread,
+        // Before the first reload since the app started, what they already show.
+        latest =
+            if (lastContact == null && isConfigured) WidgetStore.snapshot.value.latest
+            else latestUnread.filter { !it.read }.map(entry),
+        nowPlaying = playing?.let(entry),
+        isPlaying = playback.isPlaying,
+        position = if (playback.item != null) playback.position.toInt() else playing?.position ?: 0,
+        duration = playback.duration?.toInt() ?: playing?.media?.duration,
+        hasQueue = queue != null,
+        upNext = queue.orEmpty().filter { it.id != playing?.id }.take(4).map(entry),
     )
   }
 
-  /** The local copy of the position, kept close enough for the list's marks. */
-  private var localPosition = 0
-
-  /** Takes in what the controller says. */
-  private fun follow() {
-    val player = controller ?: return
-    val id = player.currentMediaItem.itemId
-    if (id == null || player.playbackState == Player.STATE_IDLE) {
-      nowPlaying = null
-      isPlaying = false
-      return
-    }
-    if (nowPlaying?.id != id) {
-      // Playing something this screen didn't start (the app was away meanwhile).
-      nowPlaying =
-          item(id)
-              ?: Item(
-                  id = id,
-                  feedId = "",
-                  title = player.mediaMetadata.title?.toString() ?: "",
-                  published = 0,
-                  read = false,
-                  starred = false,
-              )
-      chapters = emptyList()
-      launch { loadChapters(id) }
-    }
-    isPlaying = player.isPlaying
-    position = player.currentPosition / 1000.0
-    duration = player.duration.takeIf { it != C.TIME_UNSET && it > 0 }?.let { it / 1000.0 }
-    speed = player.playbackParameters.speed
-    val seconds = position.toInt()
-    if (kotlin.math.abs(seconds - localPosition) >= 15 || !isPlaying) {
-      localPosition = seconds
-      update(id) { it.copy(position = seconds) }
-    }
-  }
-
-  /** Played to the end: the service has told the server; catch up here. */
-  private fun ended() {
-    val item = nowPlaying ?: return
-    controller?.clearMediaItems()
-    nowPlaying = null
-    isPlaying = false
-    chapters = emptyList()
-    finishedHere(item)
-  }
-
-  /** An episode finished (and the server told): read, position forgotten, counts updated. */
-  private fun finishedHere(item: Item) {
-    val wasUnread = !(this.item(item.id) ?: item).read
-    update(item.id) { it.copy(position = 0, read = true) }
-    leaveQueue(item.id)
-    if (wasUnread) {
-      feeds = feeds.map {
-        if (it.id == item.feedId) it.copy(unread = maxOf(0, it.unread - 1)) else it
-      }
-      updateUnread()
-    }
-  }
-
-  private suspend fun loadChapters(id: Long) {
-    val item = item(id) ?: return
-    if (item.media?.chapters == null) return
-    val loaded = runCatching { api.chapters(id) }.getOrDefault(emptyList())
-    if (nowPlaying?.id == id) chapters = loaded
-  }
-
-  /** Whether [item] is the episode playing (or paused). */
-  fun isCurrent(item: Item): Boolean = nowPlaying?.id == item.id
-
-  /**
-   * Starts an episode (its video, with [video]), resuming where it was left; or, if it is the one
-   * playing that way, pauses or resumes it.
-   */
-  fun play(item: Item, video: Boolean = false) {
-    val player = controller ?: return
-    if (isCurrent(item) && playingVideo == video) {
-      togglePause()
-      return
-    }
-    val media = item.media ?: return
-    val switching = isCurrent(item)
-    // Switching between an episode's audio and video carries on from where the other was.
-    val start = if (switching) position.toInt() else startAt(this.item(item.id) ?: item)
-    val feed = feeds.firstOrNull { it.id == item.feedId }
-    val toPlay = mediaItem(item, feed, video, start) ?: return
-    // Save the one playing before it is replaced; the service only saves what it plays.
-    nowPlaying?.let { old ->
-      val at = (player.currentPosition / 1000).toInt()
-      update(old.id) { it.copy(position = at) }
-      launch { run { api.setPosition(old.id, at) } }
-    }
-    nowPlaying = item
-    playingVideo = video
-    position = start.toDouble()
-    duration = media.duration?.toDouble()
-    localPosition = start
-    chapters = emptyList()
-    player.setMediaItem(toPlay, start * 1000L)
-    player.prepare()
-    player.play()
-    launch { loadChapters(item.id) }
-  }
-
-  fun togglePause() {
-    val player = controller ?: return
-    if (player.isPlaying) player.pause() else player.play()
-  }
-
-  fun seekTo(seconds: Double) {
-    val player = controller ?: return
-    val to = duration?.let { seconds.coerceIn(0.0, it) } ?: maxOf(0.0, seconds)
-    player.seekTo((to * 1000).toLong())
-    position = to
-  }
-
-  fun skip(forward: Boolean) {
-    val player = controller ?: return
-    if (forward) player.seekForward() else player.seekBack()
-  }
-
-  /**
-   * The next chapter, or (`next` false) the start of this one, or the one before near its start.
-   */
-  fun jumpChapter(next: Boolean) {
-    val starts = chapters.filter { !it.hidden }.map { it.start }
-    if (next) {
-      starts.firstOrNull { it > position + 0.5 }?.let { seekTo(it) }
-    } else {
-      seekTo(starts.lastOrNull { it < position - 3 } ?: 0.0)
-    }
-  }
-
-  /** The chapter at the current position. */
-  val chapter: Chapter?
-    get() = chapters.filter { !it.hidden }.lastOrNull { it.start <= position }
-
-  /** Steps through 1×, 1.25×, 1.5×, 1.75×, 2× and 0.75×. */
-  fun nextSpeed() {
-    val player = controller ?: return
-    val speeds = listOf(1f, 1.25f, 1.5f, 1.75f, 2f, 0.75f)
-    val i = speeds.indexOfFirst { kotlin.math.abs(it - speed) < 0.01f }
-    player.setPlaybackSpeed(speeds[(i + 1) % speeds.size])
-  }
-
-  /** Stops playing; the service saves the position as it pauses. */
-  fun stopPlaying() {
-    val player = controller ?: return
-    val item = nowPlaying ?: return
-    val at = (player.currentPosition / 1000).toInt()
-    val nearEnd = duration?.let { position >= it - 30 } ?: false
-    player.pause()
-    player.clearMediaItems()
-    nowPlaying = null
-    isPlaying = false
-    chapters = emptyList()
-    showPlayer = false
-    launch {
-      if (nearEnd) {
-        finished(context, item.id)
-        finishedHere(item)
-      } else {
-        update(item.id) { it.copy(position = at) }
-        run { api.setPosition(item.id, at) }
-      }
-    }
-  }
-
-  // Up Next
-
-  fun isQueued(item: Item): Boolean = queue.orEmpty().any { it.id == item.id }
-
-  /** Adds an episode to Up Next: to play next, or after the rest. Moves it if it is there. */
-  fun enqueue(item: Item, next: Boolean = false) {
-    val rest = queue.orEmpty().filter { it.id != item.id }
-    setQueue(if (next) listOf(item) + rest else rest + item)
-  }
-
-  fun dequeue(item: Item) = setQueue(queue.orEmpty().filter { it.id != item.id })
-
-  /** Moves an episode one place later ([by] 1) or earlier (-1) in Up Next. */
-  fun moveInQueue(item: Item, by: Int) {
-    val list = queue.orEmpty().toMutableList()
-    val from = list.indexOfFirst { it.id == item.id }
-    val to = from + by
-    if (from < 0 || to !in list.indices) return
-    list.add(to, list.removeAt(from))
-    setQueue(list)
-  }
-
-  /** Replaces Up Next: here at once, then as the server keeps it (or back, if it fails). */
-  private fun setQueue(new: List<Item>) {
-    val old = queue
-    show(new)
-    launch {
-      var kept: List<Item>? = null
-      run { kept = api.setQueue(new.map { it.id }) }
-      show(kept ?: old)
-    }
-  }
-
-  private fun show(new: List<Item>?) {
-    queue = new
-    if (showingQueue) items = new.orEmpty()
-    syncNext()
-    saveCache()
-  }
-
-  /** Takes an episode out of Up Next here (the server already has). */
-  private fun leaveQueue(id: Long) {
-    if (queue.orEmpty().none { it.id == id }) return
-    queue = queue?.filter { it.id != id }
-    if (showingQueue) items = items.filter { it.id != id }
-  }
-
-  /** Tells the player what follows the episode playing: the first in Up Next. */
-  private fun syncNext() {
-    val player = controller ?: return
-    val playing = player.currentMediaItem.itemId ?: return
-    val next = queue.orEmpty().firstOrNull { it.id != playing }
-    player.followWith(next?.let { mediaItem(it, feeds.firstOrNull { f -> f.id == it.feedId }) })
-  }
-
-  suspend fun chapters(item: Item): List<Chapter> =
-      runCatching { api.chapters(item.id) }.getOrDefault(emptyList())
-
-  suspend fun transcript(item: Item): Transcript? {
-    var transcript: Transcript? = null
-    run { transcript = api.transcript(item.id) }
-    return transcript
-  }
-
-  override fun onCleared() {
-    controller?.release()
-    super.onCleared()
+  companion object {
+    /** How long the Undo toast stays. */
+    const val UNDO_MS = 6000L
   }
 }

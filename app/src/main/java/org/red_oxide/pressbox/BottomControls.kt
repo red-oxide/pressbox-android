@@ -13,11 +13,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.outlined.Headphones
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Newspaper
 import androidx.compose.material3.BottomAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Surface
@@ -91,6 +95,51 @@ fun Action(
       if (tint != null && enabled) Icon(icon, contentDescription = label, tint = tint)
       else Icon(icon, contentDescription = label)
     }
+  }
+}
+
+/** As [Action], for something that is on or off; filled while it is on. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ToggleAction(
+    label: String,
+    icon: ImageVector,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
+  TooltipBox(
+      positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+      tooltip = { PlainTooltip { Text(label) } },
+      state = rememberTooltipState(),
+  ) {
+    IconToggleButton(
+        checked = checked,
+        onCheckedChange = onChange,
+        colors =
+            IconButtonDefaults.iconToggleButtonColors(
+                checkedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                checkedContentColor = MaterialTheme.colorScheme.primary,
+            ),
+    ) {
+      Icon(icon, contentDescription = label)
+    }
+  }
+}
+
+/**
+ * News and Podcasts, for the bottom bars of the feed list, All items and Starred: both on shows
+ * everything. Turning off the only one on switches to the other, so the lists are never empty by
+ * choice.
+ */
+@Composable
+fun KindToggles(store: Store) {
+  ToggleAction("News", Icons.Outlined.Newspaper, store.shows.news) {
+    store.haptic(Feedback.Kind.Toggle)
+    store.updateShows(store.shows.withNews(it))
+  }
+  ToggleAction("Podcasts", Icons.Outlined.Headphones, store.shows.podcasts) {
+    store.haptic(Feedback.Kind.Toggle)
+    store.updateShows(store.shows.withPodcasts(it))
   }
 }
 

@@ -33,6 +33,13 @@ object Cache {
 
   private fun file(context: Context) = AtomicFile(File(context.filesDir, "pressbox-cache.json"))
 
+  /**
+   * Changes not sent to the server yet, kept apart from the snapshot so they survive it failing to
+   * load.
+   */
+  private fun outboxFile(context: Context) =
+      AtomicFile(File(context.filesDir, "pressbox-outbox.json"))
+
   fun load(context: Context): Snapshot? =
       try {
         val text = file(context).readFully().toString(Charsets.UTF_8)
@@ -54,8 +61,29 @@ object Cache {
         } else {
           snapshot
         }
+    write(file(context), scope) {
+      ApiClient.json.encodeToString(Snapshot.serializer(), trimmed)
+    }
+  }
+
+  fun loadOutbox(context: Context): Outbox =
+      try {
+        val text = outboxFile(context).readFully().toString(Charsets.UTF_8)
+        ApiClient.json.decodeFromString(Outbox.serializer(), text)
+      } catch (_: Exception) {
+        Outbox()
+      }
+
+  fun saveOutbox(context: Context, scope: CoroutineScope, outbox: Outbox) =
+      write(outboxFile(context), scope) {
+        ApiClient.json.encodeToString(Outbox.serializer(), outbox)
+      }
+
+  fun write(file: File, scope: CoroutineScope, text: () -> String) =
+      write(AtomicFile(file), scope, text)
+
+  private fun write(file: AtomicFile, scope: CoroutineScope, text: () -> String) {
     scope.launch(writer) {
-      val file = file(context)
       val out =
           try {
             file.startWrite()
@@ -63,11 +91,7 @@ object Cache {
             return@launch
           }
       try {
-        out.write(
-            ApiClient.json
-                .encodeToString(Snapshot.serializer(), trimmed)
-                .toByteArray(Charsets.UTF_8)
-        )
+        out.write(text().toByteArray(Charsets.UTF_8))
         file.finishWrite(out)
       } catch (_: Exception) {
         // A cache that fails to save is not worth bothering the user about.
@@ -76,7 +100,11 @@ object Cache {
     }
   }
 
-  fun clear(context: Context) {
-    file(context).delete()
+  /** Forgets everything, including unsent changes (signing out), after any write under way. */
+  fun clear(context: Context, scope: CoroutineScope) {
+    scope.launch(writer) {
+      file(context).delete()
+      outboxFile(context).delete()
+    }
   }
 }

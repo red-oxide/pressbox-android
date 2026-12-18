@@ -13,6 +13,13 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+/** Where the API token is kept; tests have no Keystore, and use their own. */
+interface Tokens {
+  fun token(context: Context): String?
+
+  fun setToken(context: Context, token: String)
+}
+
 /**
  * Keeps the API token encrypted with a key in the Android Keystore, rather than in plain
  * preferences.
@@ -21,7 +28,7 @@ import javax.crypto.spec.GCMParameterSpec
  * count; the biometric lock guards the app's UI instead. The key can't leave this device, and the
  * app's data is excluded from backups, so the token never does either.
  */
-object TokenStore {
+object TokenStore : Tokens {
   private const val ALIAS = "pressbox-api-token"
   private const val PREFS = "token"
   private const val KEY = "ciphertext"
@@ -45,7 +52,7 @@ object TokenStore {
     return generator.generateKey()
   }
 
-  fun token(context: Context): String? {
+  override fun token(context: Context): String? {
     val stored =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, null)
             ?: return null
@@ -60,7 +67,7 @@ object TokenStore {
     }
   }
 
-  fun setToken(context: Context, token: String) {
+  override fun setToken(context: Context, token: String) {
     val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     val trimmed = token.trim()
     if (trimmed.isEmpty()) {

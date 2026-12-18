@@ -3,36 +3,46 @@
 
 package org.red_oxide.pressbox
 
+import android.media.MediaRouter2
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
-import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
-import androidx.compose.material.icons.automirrored.filled.PlaylistAddCheck
-import androidx.compose.material.icons.filled.Forward30
+import androidx.compose.material.icons.automirrored.outlined.PlaylistPlay
+import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.ClosedCaption
-import androidx.compose.material.icons.outlined.OndemandVideo
-import androidx.compose.material3.Button
+import androidx.compose.material.icons.outlined.Replay
+import androidx.compose.material.icons.outlined.SpeakerGroup
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -51,105 +61,25 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
-
-/** `m:ss`, or `h:mm:ss` from an hour. */
-fun formatTime(seconds: Double): String {
-  val s = maxOf(0, seconds.toLong())
-  val (h, m, sec) = Triple(s / 3600, s / 60 % 60, s % 60)
-  return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%d:%02d".format(m, sec)
-}
-
-/** Above an episode's article: play, watch, chapters and transcript. */
-@Composable
-fun EpisodeHeader(store: Store, item: Item) {
-  val media = item.media ?: return
-  var showChapters by remember { mutableStateOf(false) }
-  var showTranscript by remember { mutableStateOf(false) }
-  val current = store.isCurrent(item)
-  val playingAudio = current && !store.playingVideo
-  val playingVideo = current && store.playingVideo
-  val facts = buildList {
-    media.duration?.let { add(formatTime(it.toDouble())) }
-    when {
-      media.season != null && media.episode != null ->
-          add("Season ${media.season}, episode ${media.episode}")
-      media.episode != null -> add("Episode ${media.episode}")
-    }
-  }
-  Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 12.dp)) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      Button(onClick = { store.play(item) }) {
-        Icon(
-            if (playingAudio && store.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-            contentDescription = null,
-        )
-        Spacer(Modifier.width(6.dp))
-        Text(
-            when {
-              playingAudio -> if (store.isPlaying) "Pause" else "Resume"
-              item.position > 0 -> "Resume from ${formatTime(item.position.toDouble())}"
-              else -> "Play"
-            }
-        )
-      }
-      if (media.video != null) {
-        FilledTonalButton(onClick = { store.play(item, video = true) }) {
-          Icon(Icons.Outlined.OndemandVideo, contentDescription = null)
-          Spacer(Modifier.width(6.dp))
-          Text(if (playingVideo && store.isPlaying) "Pause" else "Video")
-        }
-      }
-      if (media.chapters != null) {
-        IconButton(onClick = { showChapters = true }) {
-          Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = "Chapters")
-        }
-      }
-      if (media.transcripts.isNotEmpty()) {
-        IconButton(onClick = { showTranscript = true }) {
-          Icon(Icons.Outlined.ClosedCaption, contentDescription = "Transcript")
-        }
-      }
-      // Servers without a queue: no Up Next.
-      if (store.queue != null) {
-        val queued = store.isQueued(item)
-        IconButton(onClick = { if (queued) store.dequeue(item) else store.enqueue(item) }) {
-          Icon(
-              if (queued) Icons.AutoMirrored.Filled.PlaylistAddCheck
-              else Icons.AutoMirrored.Filled.PlaylistAdd,
-              contentDescription = if (queued) "Remove from Up Next" else "Add to Up Next",
-          )
-        }
-      }
-    }
-    if (facts.isNotEmpty()) {
-      Text(
-          facts.joinToString(" · "),
-          style = MaterialTheme.typography.bodySmall,
-          color = Theme.palette.mutedText,
-      )
-    }
-  }
-  if (showChapters) {
-    var chapters by remember { mutableStateOf<List<Chapter>?>(null) }
-    LaunchedEffect(item.id) { chapters = store.chapters(item) }
-    Sheet(onDismiss = { showChapters = false }) {
-      ChapterList(store, item, if (current) store.chapters else chapters.orEmpty())
-    }
-  }
-  if (showTranscript) {
-    Sheet(onDismiss = { showTranscript = false }) { TranscriptList(store, item) }
-  }
-}
+import coil3.compose.AsyncImage
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Sheet(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+fun Sheet(onDismiss: () -> Unit, content: @Composable () -> Unit) {
   ModalBottomSheet(
       onDismissRequest = onDismiss,
       sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -158,11 +88,25 @@ private fun Sheet(onDismiss: () -> Unit, content: @Composable () -> Unit) {
   }
 }
 
+/** An episode's chapters, in a sheet, loaded if it isn't the one playing. */
+@Composable
+fun ChapterSheet(store: Store, item: Item, onDismiss: () -> Unit) {
+  var loaded by remember(item.id) { mutableStateOf(emptyList<Chapter>()) }
+  val current = store.playback.isCurrent(item)
+  LaunchedEffect(item.id, current) { if (!current) loaded = store.chapters(item.id) }
+  Sheet(onDismiss) { ChapterList(store, item, if (current) store.playback.chapters else loaded) }
+}
+
+@Composable
+fun TranscriptSheet(store: Store, item: Item, onDismiss: () -> Unit) {
+  Sheet(onDismiss) { TranscriptList(store, item) }
+}
+
 /** An episode's chapters; while it plays, the current one is marked and a tap jumps to one. */
 @Composable
 fun ChapterList(store: Store, item: Item, chapters: List<Chapter>) {
-  val playing = store.isCurrent(item)
-  val now = if (playing) store.chapter else null
+  val playing = store.playback.isCurrent(item)
+  val now = if (playing) store.playback.chapter else null
   val visible = chapters.filter { !it.hidden }
   if (visible.isEmpty()) {
     Text("No chapters", Modifier.padding(24.dp), color = Theme.palette.mutedText)
@@ -172,7 +116,7 @@ fun ChapterList(store: Store, item: Item, chapters: List<Chapter>) {
     items(visible) { chapter ->
       Row(
           Modifier.fillMaxWidth()
-              .clickable(enabled = playing) { store.seekTo(chapter.start) }
+              .clickable(enabled = playing) { store.playback.seekTo(chapter.start) }
               .padding(horizontal = 20.dp, vertical = 12.dp)
       ) {
         Text(
@@ -200,10 +144,9 @@ fun TranscriptList(store: Store, item: Item) {
     loaded = true
   }
   val segments = transcript?.segments.orEmpty()
-  val playing = store.isCurrent(item)
-  val current =
-      if (playing) segments.indexOfLast { it.start <= store.position && store.position < it.end }
-      else -1
+  val playing = store.playback.isCurrent(item)
+  val at = store.playback.position
+  val current = if (playing) segments.indexOfLast { it.start <= at && at < it.end } else -1
   val list = rememberLazyListState()
   LaunchedEffect(current) { if (current >= 0) list.animateScrollToItem(current) }
   when {
@@ -216,7 +159,7 @@ fun TranscriptList(store: Store, item: Item) {
             val segment = segments[i]
             Column(
                 Modifier.fillMaxWidth()
-                    .clickable(enabled = playing) { store.seekTo(segment.start) }
+                    .clickable(enabled = playing) { store.playback.seekTo(segment.start) }
                     .padding(horizontal = 20.dp, vertical = 8.dp)
             ) {
               Text(
@@ -234,24 +177,71 @@ fun TranscriptList(store: Store, item: Item) {
   }
 }
 
-/** The bar along the bottom while an episode plays: tap it for the full player. */
+/** A skip button's arrow with the seconds it jumps, as set in Settings. */
+@Composable
+private fun SkipButton(store: Store, forward: Boolean) {
+  val seconds = if (forward) store.playback.skipForward else store.playback.skipBack
+  IconButton(onClick = { store.playback.skip(forward) }) {
+    Box(contentAlignment = Alignment.Center) {
+      Icon(
+          Icons.Outlined.Replay,
+          contentDescription = if (forward) "Forward $seconds seconds" else "Back $seconds seconds",
+          modifier = Modifier.size(32.dp).then(if (forward) Modifier.scale(-1f, 1f) else Modifier),
+      )
+      Text(
+          seconds.toString(),
+          fontSize = 9.sp,
+          lineHeight = 9.sp,
+          fontWeight = FontWeight.Bold,
+          modifier = Modifier.padding(top = 3.dp),
+      )
+    }
+  }
+}
+
+@Composable
+private fun PlayPause(store: Store, size: Int) {
+  val playing = store.playback.isPlaying
+  IconButton(
+      onClick = { store.playback.togglePause() },
+      modifier = Modifier.size((size * 3 / 2).dp),
+  ) {
+    Icon(
+        if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+        contentDescription = if (playing) "Pause" else "Play",
+        modifier = Modifier.size(size.dp),
+    )
+  }
+}
+
+/**
+ * The bar along the bottom while an episode plays: tap it for the full player. Back is on the left
+ * and Play on the right, far apart, so a tap meant for one doesn't land on the other.
+ */
 @Composable
 fun MiniPlayer(store: Store, modifier: Modifier = Modifier) {
-  val item = store.nowPlaying ?: return
+  val playback = store.playback
+  val item = playback.item ?: return
   Surface(modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
     Column {
-      val duration = store.duration
+      val duration = playback.duration
       if (duration != null && duration > 0) {
         LinearProgressIndicator(
-            progress = { (store.position / duration).toFloat().coerceIn(0f, 1f) },
+            progress = { (playback.position / duration).toFloat().coerceIn(0f, 1f) },
             modifier = Modifier.fillMaxWidth(),
+            drawStopIndicator = {},
         )
       }
       Row(
-          Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+          Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
           verticalAlignment = Alignment.CenterVertically,
       ) {
-        Column(Modifier.weight(1f).clickable { store.showPlayer = true }) {
+        SkipButton(store, forward = false)
+        Column(
+            Modifier.weight(1f)
+                .clickable(onClickLabel = "Open the player") { playback.showPlayer = true }
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+        ) {
           Text(
               item.title,
               style = MaterialTheme.typography.titleSmall,
@@ -259,108 +249,71 @@ fun MiniPlayer(store: Store, modifier: Modifier = Modifier) {
               overflow = TextOverflow.Ellipsis,
           )
           Text(
-              store.chapter?.title ?: store.feedTitle(item.feedId),
+              playback.chapter?.title ?: store.feedTitle(item.feedId),
               style = MaterialTheme.typography.bodySmall,
               color = Theme.palette.mutedText,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
           )
         }
-        IconButton(onClick = { store.skip(forward = false) }) {
-          Icon(Icons.Filled.Replay10, contentDescription = "Back 10 seconds")
-        }
-        IconButton(onClick = { store.togglePause() }) {
-          Icon(
-              if (store.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-              contentDescription = if (store.isPlaying) "Pause" else "Play",
-          )
-        }
+        PlayPause(store, size = 28)
       }
     }
   }
-  if (store.showPlayer) NowPlaying(store)
 }
 
 /** The full player. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun NowPlaying(store: Store) {
-  val item = store.nowPlaying ?: return
+fun NowPlaying(store: Store) {
+  val playback = store.playback
+  val item = playback.item ?: return
   var showChapters by remember { mutableStateOf(false) }
   var showTranscript by remember { mutableStateOf(false) }
-  var scrubbing by remember { mutableStateOf<Float?>(null) }
-  ModalBottomSheet(
-      onDismissRequest = { store.showPlayer = false },
-      sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-  ) {
+  var showUpNext by remember { mutableStateOf(false) }
+  Sheet(onDismiss = { playback.showPlayer = false }) {
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp),
+        Modifier.fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp)
+            .padding(bottom = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      if (store.playingVideo) VideoSurface(store)
+      if (playback.isVideo) {
+        VideoSurface(store, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+      } else {
+        Artwork(playback.chapter?.image ?: store.artwork(item))
+      }
       Text(
           item.title,
           style = MaterialTheme.typography.titleMedium,
           maxLines = 3,
           overflow = TextOverflow.Ellipsis,
+          textAlign = TextAlign.Center,
       )
       Text(
-          store.chapter?.title ?: store.feedTitle(item.feedId),
+          playback.chapter?.title ?: store.feedTitle(item.feedId),
           style = MaterialTheme.typography.bodyMedium,
           color = Theme.palette.mutedText,
+          textAlign = TextAlign.Center,
       )
-      val duration = store.duration ?: maxOf(store.position, 1.0)
-      val shown = scrubbing?.toDouble() ?: store.position
-      Slider(
-          value = shown.toFloat(),
-          onValueChange = { scrubbing = it },
-          onValueChangeFinished = {
-            scrubbing?.let { store.seekTo(it.toDouble()) }
-            scrubbing = null
-          },
-          valueRange = 0f..duration.toFloat(),
-      )
-      Row(Modifier.fillMaxWidth()) {
-        Text(formatTime(shown), style = MaterialTheme.typography.labelMedium)
-        Spacer(Modifier.weight(1f))
-        store.duration?.let {
-          Text("-" + formatTime(it - shown), style = MaterialTheme.typography.labelMedium)
-        }
-      }
+      ScrubBar(playback)
       Row(verticalAlignment = Alignment.CenterVertically) {
-        IconButton(
-            onClick = { store.jumpChapter(next = false) },
-            enabled = store.chapters.isNotEmpty(),
-        ) {
+        val hasChapters = playback.chapters.isNotEmpty()
+        IconButton(onClick = { playback.jumpChapter(next = false) }, enabled = hasChapters) {
           Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous chapter")
         }
-        IconButton(onClick = { store.skip(forward = false) }) {
-          Icon(Icons.Filled.Replay10, contentDescription = "Back 10 seconds")
-        }
-        IconButton(onClick = { store.togglePause() }, modifier = Modifier.size(72.dp)) {
-          Icon(
-              if (store.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-              contentDescription = if (store.isPlaying) "Pause" else "Play",
-              modifier = Modifier.size(48.dp),
-          )
-        }
-        IconButton(onClick = { store.skip(forward = true) }) {
-          Icon(Icons.Filled.Forward30, contentDescription = "Forward 30 seconds")
-        }
-        IconButton(
-            onClick = { store.jumpChapter(next = true) },
-            enabled = store.chapters.isNotEmpty(),
-        ) {
+        SkipButton(store, forward = false)
+        PlayPause(store, size = 48)
+        SkipButton(store, forward = true)
+        IconButton(onClick = { playback.jumpChapter(next = true) }, enabled = hasChapters) {
           Icon(Icons.Filled.SkipNext, contentDescription = "Next chapter")
         }
       }
       Row(verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = { store.nextSpeed() }) {
-          val speed = store.speed
-          Text(if (speed % 1f == 0f) "${speed.toInt()}×" else "$speed×")
-        }
-        if (store.chapters.isNotEmpty()) {
+        TextButton(onClick = { playback.nextSpeed() }) { Text(speedLabel(playback.speed)) }
+        SleepMenu(playback)
+        if (playback.chapters.isNotEmpty()) {
           IconButton(onClick = { showChapters = true }) {
             Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = "Chapters")
           }
@@ -370,37 +323,165 @@ private fun NowPlaying(store: Store) {
             Icon(Icons.Outlined.ClosedCaption, contentDescription = "Transcript")
           }
         }
-        IconButton(onClick = { store.stopPlaying() }) {
+        if (store.queue != null) {
+          IconButton(onClick = { showUpNext = true }) {
+            Icon(Icons.AutoMirrored.Outlined.PlaylistPlay, contentDescription = "Up Next")
+          }
+        }
+        OutputButton()
+        IconButton(onClick = { playback.stop() }) {
           Icon(Icons.Filled.Stop, contentDescription = "Stop")
         }
       }
+      SleepNote(playback)
+      playback.errorMessage?.let {
+        Text(it, style = MaterialTheme.typography.bodySmall, color = Theme.palette.error)
+      }
     }
   }
-  if (showChapters) {
-    Sheet(onDismiss = { showChapters = false }) { ChapterList(store, item, store.chapters) }
-  }
-  if (showTranscript) {
-    Sheet(onDismiss = { showTranscript = false }) { TranscriptList(store, item) }
+  if (showChapters) ChapterSheet(store, item, onDismiss = { showChapters = false })
+  if (showTranscript) TranscriptSheet(store, item, onDismiss = { showTranscript = false })
+  if (showUpNext) UpNextSheet(store, onDismiss = { showUpNext = false })
+}
+
+/** The progress slider and times. Dragging only seeks when let go. */
+@Composable
+private fun ScrubBar(playback: Playback) {
+  var scrubbing by remember { mutableStateOf<Float?>(null) }
+  val duration = maxOf(playback.duration ?: playback.position, 1.0)
+  val shown = scrubbing?.toDouble() ?: playback.position
+  Column(Modifier.fillMaxWidth()) {
+    Slider(
+        value = shown.toFloat().coerceIn(0f, duration.toFloat()),
+        onValueChange = { scrubbing = it },
+        onValueChangeFinished = {
+          scrubbing?.let { playback.seekTo(it.toDouble()) }
+          scrubbing = null
+        },
+        valueRange = 0f..duration.toFloat(),
+    )
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+      Text(formatTime(shown), style = MaterialTheme.typography.labelMedium)
+      Spacer(Modifier.weight(1f))
+      if (playback.isLoading) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+      Spacer(Modifier.weight(1f))
+      playback.duration?.let {
+        Text("-" + formatTime(it - shown), style = MaterialTheme.typography.labelMedium)
+      }
+    }
   }
 }
 
-/** The episode's video, drawn by Media3's player view (with its full-screen button). */
+/** The sleep timer: off, a number of minutes, or the end of the episode. */
+@Composable
+private fun SleepMenu(playback: Playback) {
+  var expanded by remember { mutableStateOf(false) }
+  Box {
+    IconButton(onClick = { expanded = true }) {
+      Icon(
+          if (playback.sleepTimer == null) Icons.Outlined.Bedtime else Icons.Filled.Bedtime,
+          contentDescription = "Sleep timer",
+      )
+    }
+    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+      val choose = { timer: SleepTimer? ->
+        expanded = false
+        playback.updateSleepTimer(timer)
+      }
+      DropdownMenuItem(
+          text = { Text("Off") },
+          enabled = playback.sleepTimer != null,
+          onClick = { choose(null) },
+      )
+      for (minutes in Playback.SLEEP_MINUTES) {
+        DropdownMenuItem(
+            text = { Text("$minutes minutes") },
+            onClick = { choose(SleepTimer.Minutes(minutes)) },
+        )
+      }
+      DropdownMenuItem(
+          text = { Text("End of episode") },
+          onClick = { choose(SleepTimer.EndOfEpisode) },
+      )
+    }
+  }
+}
+
+@Composable
+private fun SleepNote(playback: Playback) {
+  val at = playback.sleepAt
+  var now by remember { mutableStateOf(System.currentTimeMillis()) }
+  LaunchedEffect(at) {
+    while (at != null) {
+      now = System.currentTimeMillis()
+      delay(1000)
+    }
+  }
+  val text =
+      when {
+        at != null -> "Pauses in ${formatTime((at - now) / 1000.0)}"
+        playback.sleepTimer == SleepTimer.EndOfEpisode -> "Pauses at the end of this episode"
+        else -> return
+      }
+  Text(text, style = MaterialTheme.typography.bodySmall, color = Theme.palette.mutedText)
+}
+
+/**
+ * Chooses where it plays: the phone, headphones, a speaker. Older Androids only offer that in the
+ * media notification.
+ */
+@Composable
+private fun OutputButton() {
+  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+  val context = LocalContext.current
+  IconButton(onClick = { MediaRouter2.getInstance(context).showSystemOutputSwitcher() }) {
+    Icon(Icons.Outlined.SpeakerGroup, contentDescription = "Audio output")
+  }
+}
+
+/** The episode's (or its chapter's) artwork, or the feed's. */
+@Composable
+private fun Artwork(image: String?) {
+  Box(
+      Modifier.widthIn(max = 280.dp)
+          .fillMaxWidth()
+          .aspectRatio(1f)
+          .clip(RoundedCornerShape(16.dp))
+          .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+      contentAlignment = Alignment.Center,
+  ) {
+    Icon(
+        Icons.Filled.GraphicEq,
+        contentDescription = null,
+        tint = Theme.palette.mutedText,
+        modifier = Modifier.size(64.dp),
+    )
+    AsyncImage(
+        model = image,
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize(),
+    )
+  }
+}
+
+/** The episode's video, drawn by Media3's player view, with its full-screen button. */
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
-private fun VideoSurface(store: Store) {
-  val controller = store.controller ?: return
+fun VideoSurface(store: Store, modifier: Modifier = Modifier, controls: Boolean = true) {
+  val playback = store.playback
   AndroidView(
-      modifier =
-          Modifier.fillMaxWidth()
-              .aspectRatio(16f / 9f)
-              .background(androidx.compose.ui.graphics.Color.Black),
+      modifier = modifier.background(Color.Black),
       factory = { context ->
         PlayerView(context).apply {
-          player = controller
-          useController = true
+          setFullscreenButtonClickListener { playback.fullScreen = !playback.fullScreen }
+          setFullscreenButtonState(playback.fullScreen)
         }
       },
-      update = { view -> view.player = controller },
+      update = { view ->
+        view.player = playback.player
+        view.useController = controls
+      },
       onRelease = { view -> view.player = null },
   )
 }

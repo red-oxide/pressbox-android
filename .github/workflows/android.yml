@@ -30,8 +30,16 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v5
 
-      - name: Build the debug app and run lint
-        run: ./gradlew assembleDebug lintDebug
+      - name: Build the debug app, run the unit tests and lint
+        run: ./gradlew assembleDebug testDebugUnitTest lintDebug
+
+      - name: Upload the screens the tests drew
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: pressbox-screens
+          path: app/build/screens/*.png
+          if-no-files-found: ignore
 
       - name: Upload the debug APK
         uses: actions/upload-artifact@v5

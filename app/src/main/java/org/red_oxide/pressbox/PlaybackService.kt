@@ -3,58 +3,52 @@
 
 package org.red_oxide.pressbox
 
-import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import androidx.annotation.OptIn
-import androidx.core.os.bundleOf
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
-import kotlin.coroutines.cancellation.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
  * Plays podcast episodes in the background with ExoPlayer, behind a media session: the
  * notification, the lock screen, headphones and Bluetooth controls all reach it.
  *
- * It saves the position on the server itself (every [SAVE_EVERY_MS] while playing, and on pause),
- * and marks an episode read when it plays to the end, so that keeps working with the app's screens
- * gone. Each media item's id is the pressbox item id.
+ * The app's [Store] and [Playback] run in the same process, with or without a screen, so this tells
+ * them what the player does: the position is saved every [SAVE_EVERY] seconds while playing and on
+ * pause, and an episode that plays to the end is marked read. Each media item's id is the pressbox
+ * item id.
  *
- * Up Next: the first episode in the server's queue waits in the player's playlist after the one
- * playing, so playback runs on into it without stopping (a service can't always start playing again
- * from the background once it has stopped).
+ * Up Next: the first episode in it waits in the player's playlist after the one playing, so
+ * playback runs on into it without stopping (a service can't always start playing again from the
+ * background once it has stopped).
  */
+@OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
   companion object {
-    const val SAVE_EVERY_MS = 15_000L
-    const val SKIP_BACK_MS = 10_000L
-    const val SKIP_FORWARD_MS = 30_000L
+    const val SAVE_EVERY = 15
   }
 
   private var session: MediaSession? = null
-  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-  private var saving: Job? = null
+  private val playback by lazy { store.playback }
+  private var ticking: Job? = null
 
   /** The episode the player is on, to tell which one finished when it moves to the next. */
-  private var current: Long? = null
+  private var current: Item? = null
 
-  @OptIn(UnstableApi::class)
   override fun onCreate() {
     super.onCreate()
     val player =
@@ -68,55 +62,143 @@ class PlaybackService : MediaSessionService() {
             )
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
-            .setSeekBackIncrementMs(SKIP_BACK_MS)
-            .setSeekForwardIncrementMs(SKIP_FORWARD_MS)
+            // For the video view's own buttons; the session has [SkippingPlayer].
+            .setSeekBackIncrementMs(playback.skipBack * 1000L)
+            .setSeekForwardIncrementMs(playback.skipForward * 1000L)
             .build()
-    player.addListener(
-        object : Player.Listener {
-          override fun onIsPlayingChanged(isPlaying: Boolean) {
-            saving?.cancel()
-            if (isPlaying) {
-              saving = scope.launch {
-                while (isActive) {
-                  delay(SAVE_EVERY_MS)
-                  save(player)
-                }
+    player.addListener(Follower(player))
+    session =
+        MediaSession.Builder(this, SkippingPlayer(player, playback))
+            .setCallback(Resumption())
+            .setMediaButtonPreferences(skipButtons())
+            .build()
+    playback.onSkipsChanged = { session?.setMediaButtonPreferences(skipButtons()) }
+    playback.attach(player)
+  }
+
+  private inner class Follower(private val player: ExoPlayer) : Player.Listener {
+    override fun onEvents(player: Player, events: Player.Events) = playback.follow()
+
+    override fun onIsPlayingChanged(isPlaying: Boolean) {
+      ticking?.cancel()
+      if (isPlaying) {
+        ticking =
+            store.scope.launch {
+              var seconds = 0
+              while (isActive) {
+                delay(1000)
+                playback.follow()
+                seconds += 1
+                if (seconds % SAVE_EVERY == 0) save()
+                // The widget's progress bar.
+                if (seconds % 60 == 0) store.updateWidgets()
               }
-            } else if (player.playbackState != Player.STATE_ENDED) {
-              scope.launch { save(player) }
             }
-          }
+      } else if (player.playbackState != Player.STATE_ENDED) {
+        save()
+      }
+    }
 
-          override fun onPlaybackStateChanged(state: Int) {
-            if (state == Player.STATE_ENDED) {
-              val id = player.currentMediaItem.itemId ?: return
-              scope.launch { finished(this@PlaybackService, id) }
-            }
-          }
+    private fun save() {
+      val id = player.currentMediaItem.itemId ?: return
+      // Being stopped: [Playback.stop] saves it, or marks it finished.
+      if (playback.item?.id != id) return
+      val seconds = (player.currentPosition / 1000).toInt()
+      store.scope.launch { store.savePosition(id, seconds) }
+    }
 
-          override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            val previous = current
-            current = mediaItem.itemId
-            // Only the one playing and the one after it stay in the playlist.
-            if (player.currentMediaItemIndex > 0) {
-              player.removeMediaItems(0, player.currentMediaItemIndex)
-            }
-            val ended = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
-            if (ended) {
-              // Played to the end, and on to the next in Up Next: resume it where it was left.
-              val start = mediaItem?.mediaMetadata?.extras?.getInt(START) ?: 0
-              if (start > 0) player.seekTo(start * 1000L)
-            }
-            scope.launch {
-              // The server takes a finished episode out of Up Next as it marks it read, so this
-              // comes first.
-              if (ended && previous != null) finished(this@PlaybackService, previous)
-              queueNext(player)
-            }
-          }
-        }
+    override fun onPlaybackStateChanged(state: Int) {
+      if (state == Player.STATE_ENDED && player.currentMediaItem != null) {
+        playback.ended()
+        player.clearMediaItems()
+        player.stop()
+      }
+    }
+
+    override fun onPlayerError(error: PlaybackException) {
+      playback.failed(error.cause?.message ?: error.message ?: "The episode couldn't be played.")
+    }
+
+    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+      val previous = current
+      val id = mediaItem.itemId
+      // Only the one playing and the one after it stay in the playlist.
+      if (player.currentMediaItemIndex > 0) player.removeMediaItems(0, player.currentMediaItemIndex)
+      // The podcast's own speed.
+      player.setPlaybackSpeed(playback.speedOf(mediaItem.feedId))
+      val ended = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+      if (ended) {
+        // Played to the end, and on to the next in Up Next: resume it where it was left.
+        val start = mediaItem?.mediaMetadata?.extras?.getInt(Playback.START) ?: 0
+        if (start > 0) player.seekTo(start * 1000L)
+      }
+      playback.follow()
+      current = playback.item
+      if (id == null) return
+      playback.lastEpisode = id
+      store.updateWidgets()
+      store.scope.launch {
+        // The server takes a finished episode out of Up Next as it marks it read, so this comes
+        // first.
+        if (ended && previous != null && previous.id != id) store.finished(previous)
+        playback.syncNext()
+        store.refreshQueue()
+      }
+    }
+  }
+
+  /** Back and forward, as far as set in Settings, beside play and pause. */
+  private fun skipButtons(): List<CommandButton> {
+    val back = playback.skipBack
+    val forward = playback.skipForward
+    return listOf(
+        CommandButton.Builder(
+                when (back) {
+                  5 -> CommandButton.ICON_SKIP_BACK_5
+                  10 -> CommandButton.ICON_SKIP_BACK_10
+                  15 -> CommandButton.ICON_SKIP_BACK_15
+                  30 -> CommandButton.ICON_SKIP_BACK_30
+                  else -> CommandButton.ICON_SKIP_BACK
+                }
+            )
+            .setPlayerCommand(Player.COMMAND_SEEK_BACK)
+            .setDisplayName("Back $back seconds")
+            .setSlots(CommandButton.SLOT_BACK)
+            .build(),
+        CommandButton.Builder(
+                when (forward) {
+                  5 -> CommandButton.ICON_SKIP_FORWARD_5
+                  10 -> CommandButton.ICON_SKIP_FORWARD_10
+                  15 -> CommandButton.ICON_SKIP_FORWARD_15
+                  30 -> CommandButton.ICON_SKIP_FORWARD_30
+                  else -> CommandButton.ICON_SKIP_FORWARD
+                }
+            )
+            .setPlayerCommand(Player.COMMAND_SEEK_FORWARD)
+            .setDisplayName("Forward $forward seconds")
+            .setSlots(CommandButton.SLOT_FORWARD)
+            .build(),
     )
-    session = MediaSession.Builder(this, player).build()
+  }
+
+  /** Resumes the episode last played, for headphones and the system's media controls. */
+  private inner class Resumption : MediaSession.Callback {
+    override fun onPlaybackResumption(
+        mediaSession: MediaSession,
+        controller: MediaSession.ControllerInfo,
+    ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+      val result = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
+      store.scope.launch {
+        val media = playback.resumable()
+        if (media == null) {
+          result.setException(UnsupportedOperationException("Nothing to resume."))
+        } else {
+          val start = media.mediaMetadata.extras?.getInt(Playback.START) ?: 0
+          result.set(MediaSession.MediaItemsWithStartPosition(listOf(media), 0, start * 1000L))
+        }
+      }
+      return result
+    }
   }
 
   override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
@@ -130,110 +212,29 @@ class PlaybackService : MediaSessionService() {
   }
 
   override fun onDestroy() {
+    ticking?.cancel()
+    playback.onSkipsChanged = null
+    playback.detach()
     session?.run {
       player.release()
       release()
     }
     session = null
-    scope.cancel()
     super.onDestroy()
   }
-
-  /** Puts the first episode in Up Next (other than the one playing) after the one playing. */
-  private suspend fun queueNext(player: Player) {
-    val playing = player.currentMediaItem.itemId ?: return
-    val queue: List<Item>? =
-        try {
-          api(this).queue()
-        } catch (e: CancellationException) {
-          throw e
-        } catch (_: Exception) {
-          // Offline: whatever follows now stays.
-          return
-        }
-    // A server without a queue.
-    if (queue == null) return
-    val next = queue.firstOrNull { it.id != playing }
-    val feeds = withContext(Dispatchers.IO) { Cache.load(this@PlaybackService)?.feeds.orEmpty() }
-    // Still on the same episode after the request?
-    if (player.currentMediaItem.itemId != playing) return
-    player.followWith(next?.let { mediaItem(it, feeds.firstOrNull { f -> f.id == it.feedId }) })
-  }
-
-  private suspend fun save(player: Player) {
-    val id = player.currentMediaItem.itemId ?: return
-    val seconds = (player.currentPosition / 1000).toInt()
-    quietly { api(this).setPosition(id, seconds) }
-  }
-}
-
-/** The pressbox item a media item plays. */
-val MediaItem?.itemId: Long?
-  get() = this?.mediaId?.toLongOrNull()
-
-/** Where a media item starts when the player moves on to it: seconds, in its metadata's extras. */
-private const val START = "start"
-
-/** Where to start an episode: where it was left, or the top if that was near the end. */
-fun startAt(item: Item): Int {
-  val duration = item.media?.duration
-  return if (duration != null && item.position >= duration - 30) 0 else item.position
 }
 
 /**
- * A media item that plays [item] (its video, with [video]), or `null` if it has nothing to play.
+ * Gives the session the skip lengths set in Settings, which ExoPlayer only takes when it is built.
  */
-fun mediaItem(
-    item: Item,
-    feed: Feed?,
-    video: Boolean = false,
-    start: Int = startAt(item),
-): MediaItem? {
-  val media = item.media ?: return null
-  val enclosure = (if (video) media.video else media.audio) ?: return null
-  val metadata =
-      MediaMetadata.Builder()
-          .setTitle(item.title)
-          .setArtist(feed?.title ?: item.feedId)
-          .setAlbumTitle(feed?.title ?: item.feedId)
-          .apply { (media.image ?: feed?.image)?.let { setArtworkUri(Uri.parse(it)) } }
-          .setExtras(bundleOf(START to start))
-          .build()
-  return MediaItem.Builder()
-      .setMediaId(item.id.toString())
-      .setUri(enclosure.url)
-      .setMimeType(enclosure.mime)
-      .setMediaMetadata(metadata)
-      .build()
-}
+@OptIn(UnstableApi::class)
+private class SkippingPlayer(player: Player, private val playback: Playback) :
+    ForwardingPlayer(player) {
+  override fun getSeekBackIncrement(): Long = playback.skipBack * 1000L
 
-/** Makes [next] (or nothing) the only media item after the one playing. */
-fun Player.followWith(next: MediaItem?) {
-  val after = currentMediaItemIndex + 1
-  if (after < mediaItemCount) removeMediaItems(after, mediaItemCount)
-  next?.let { addMediaItem(it) }
-}
+  override fun getSeekForwardIncrement(): Long = playback.skipForward * 1000L
 
-/** The API as the app is signed in, for the service. */
-fun api(context: Context): ApiClient {
-  val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-  return ApiClient(prefs.getString("server", "") ?: "", TokenStore.token(context))
-}
+  override fun seekBack() = playback.skip(forward = false)
 
-/** An episode played to the end: read, and its position forgotten. */
-suspend fun finished(context: Context, id: Long) {
-  quietly {
-    val api = api(context)
-    api.setPosition(id, 0)
-    api.setRead(id, true)
-  }
-}
-
-/** Runs a background request whose failure has no one to tell. */
-private suspend fun quietly(body: suspend () -> Unit) {
-  try {
-    body()
-  } catch (e: CancellationException) {
-    throw e
-  } catch (_: Exception) {}
+  override fun seekForward() = playback.skip(forward = true)
 }

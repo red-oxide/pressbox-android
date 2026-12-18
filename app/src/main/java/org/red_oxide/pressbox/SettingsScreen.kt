@@ -4,23 +4,30 @@
 package org.red_oxide.pressbox
 
 import android.Manifest
+import android.content.Intent
 import android.os.Build
 import android.provider.Settings
+import android.text.format.DateUtils
+import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -29,6 +36,8 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -36,6 +45,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -44,14 +54,19 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -59,6 +74,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -68,6 +85,12 @@ fun SettingsScreen(store: Store) {
   var confirmForget by rememberSaveable { mutableStateOf(false) }
   BackHandler(enabled = store.isConfigured) { store.showSettings = false }
   DisposableEffect(Unit) { onDispose { store.cancelPairing() } }
+  LaunchedEffect(Unit) { store.checkConnection() }
+  // Also back from Android's settings, where notifications may have been turned on.
+  LifecycleResumeEffect(Unit) {
+    store.checkNotifyAllowed()
+    onPauseOrDispose {}
+  }
 
   Scaffold(
       topBar = {
@@ -92,6 +115,7 @@ fun SettingsScreen(store: Store) {
     ) {
       if (store.isConfigured) {
         Section("Server") {
+          ConnectionStatus(store)
           Labeled("Address", store.server)
           store.serverVersion?.let { Labeled("Version", "pressboxd ${it.version}") }
           store.me?.let { me ->
@@ -101,6 +125,8 @@ fun SettingsScreen(store: Store) {
         }
         ApproveSection(store)
         Toggles(store)
+        PlaybackSection(store.playback)
+        DownloadsSection(store.downloads)
         Section(
             footer =
                 "Removes the token and saved items. Revoke it on the server with `pressboxctl revoke`."
@@ -118,6 +144,7 @@ fun SettingsScreen(store: Store) {
       store.errorMessage?.let {
         Text(it, color = palette.error, modifier = Modifier.padding(16.dp))
       }
+      AboutSection()
     }
   }
 
@@ -220,6 +247,234 @@ private fun Toggles(store: Store) {
       } else {
         store.updateNotifyUnread(enabled)
       }
+    }
+    if (store.notifyUnread && !store.notifyAllowed) {
+      // On here but off in Android's settings, so it doesn't show: say so, with the way there.
+      Column(Modifier.padding(horizontal = 16.dp)) {
+        Text(
+            "Notifications are off for pressbox in Android's settings, so the count doesn't show.",
+            color = Theme.palette.error,
+        )
+        TextButton(
+            onClick = {
+              context.startActivity(
+                  Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                      .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+              )
+            }
+        ) {
+          Text("Turn on notifications in settings")
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Whether the server can be reached: connected, offline (with changes waiting to sync), or a
+ * problem such as a rejected token; and when it last answered. Check now asks it again.
+ */
+@Composable
+private fun ConnectionStatus(store: Store) {
+  val palette = Theme.palette
+  val scope = rememberCoroutineScope()
+  var checking by remember { mutableStateOf(false) }
+  // Keeps "5 minutes ago" true.
+  var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+  LaunchedEffect(store.lastContact) {
+    while (true) {
+      now = System.currentTimeMillis()
+      delay(10_000)
+    }
+  }
+  val contact =
+      store.lastContact?.let {
+        if (now - it < DateUtils.MINUTE_IN_MILLIS) "just now"
+        else DateUtils.getRelativeTimeSpanString(it, now, DateUtils.MINUTE_IN_MILLIS).toString()
+      }
+  val waiting = store.outbox.changes.size
+  val problem = store.serverProblem
+  val (color, title, detail) =
+      when {
+        store.isOffline ->
+            Triple(
+                palette.star,
+                "Offline",
+                listOfNotNull(
+                        if (contact != null) "Last reached $contact."
+                        else if (waiting == 0) "Not reached since pressbox opened." else null,
+                        when (waiting) {
+                          0 -> null
+                          1 -> "1 change waiting to sync."
+                          else -> "$waiting changes waiting to sync."
+                        },
+                    )
+                    .joinToString(" "),
+            )
+        problem != null -> Triple(palette.error, "Can't use the server", problem)
+        contact != null -> Triple(palette.read, "Connected", "Last answered $contact.")
+        else -> Triple(palette.mutedText, "Checking…", null)
+      }
+  Row(
+      Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+      verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Box(Modifier.size(10.dp).background(color, CircleShape))
+    Spacer(Modifier.width(10.dp))
+    Column(Modifier.weight(1f)) {
+      Text(title)
+      if (detail != null) {
+        Text(detail, style = MaterialTheme.typography.bodySmall, color = palette.mutedText)
+      }
+    }
+    TextButton(
+        onClick = {
+          scope.launch {
+            checking = true
+            store.checkConnection()
+            checking = false
+          }
+        },
+        enabled = !checking && !store.isLoading,
+    ) {
+      Text("Check now")
+    }
+  }
+}
+
+/** A setting with a few values, chosen from a menu. */
+@Composable
+private fun <T> Choice(
+    label: String,
+    value: T,
+    choices: List<T>,
+    name: (T) -> String,
+    onChange: (T) -> Unit,
+) {
+  var expanded by remember { mutableStateOf(false) }
+  Row(
+      Modifier.fillMaxWidth()
+          .clickable(role = Role.DropdownList) { expanded = true }
+          .heightIn(min = 48.dp)
+          .padding(horizontal = 16.dp, vertical = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(label, modifier = Modifier.weight(1f))
+    Box {
+      Text(name(value), color = MaterialTheme.colorScheme.primary)
+      DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+        for (choice in choices) {
+          DropdownMenuItem(
+              text = { Text(name(choice)) },
+              leadingIcon = { RadioButton(selected = choice == value, onClick = null) },
+              onClick = {
+                expanded = false
+                onChange(choice)
+              },
+          )
+        }
+      }
+    }
+  }
+}
+
+/** How far the skip buttons jump, and the speed for podcasts without their own. */
+@Composable
+private fun PlaybackSection(playback: Playback) {
+  Section(
+      "Podcasts",
+      footer =
+          "Speed is for podcasts you haven't given their own: change the speed in the player and " +
+              "that podcast keeps it.",
+  ) {
+    val seconds = { value: Int -> "$value seconds" }
+    Choice("Skip back", playback.skipBack, Playback.SKIP_CHOICES, seconds) {
+      playback.updateSkipBack(it)
+    }
+    Choice("Skip forward", playback.skipForward, Playback.SKIP_CHOICES, seconds) {
+      playback.updateSkipForward(it)
+    }
+    Choice("Speed", playback.defaultSpeed, playbackSpeeds.sorted(), ::speedLabel) {
+      playback.updateDefaultSpeed(it)
+    }
+  }
+}
+
+/**
+ * Episodes saved to play offline: automatic downloads, the network they use, and the space they
+ * take.
+ */
+@Composable
+private fun DownloadsSection(downloads: Downloads) {
+  val context = LocalContext.current
+  val count = downloads.saved.size
+  Section(
+      "Downloads",
+      footer =
+          "The audio of the ${Downloads.AUTOMATIC} newest unread episodes is downloaded as they " +
+              "come in; download video, or any other episode, from its page. Downloads are " +
+              "removed once an episode is finished or read, and automatic ones once they're no " +
+              "longer among the newest unread.",
+  ) {
+    ToggleRow("Download new episodes", downloads.automatic) { downloads.updateAutomatic(it) }
+    Choice(
+        "Download over",
+        downloads.cellular,
+        listOf(false, true),
+        { if (it) "Wi-Fi and cellular" else "Wi-Fi only" },
+    ) {
+      downloads.updateCellular(it)
+    }
+    val size = Formatter.formatShortFileSize(context, downloads.bytesUsed)
+    Labeled(
+        "Saved",
+        when (count) {
+          0 -> "None"
+          1 -> "1 episode, $size"
+          else -> "$count episodes, $size"
+        },
+    )
+    OutlinedButton(
+        onClick = { downloads.removeAll() },
+        enabled = count > 0 || downloads.progress.isNotEmpty(),
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+    ) {
+      Text("Remove all downloads")
+    }
+  }
+}
+
+private const val REPOSITORY = "https://github.com/red-oxide/pressbox-android"
+
+/** The app's version and build, and where it comes from. */
+@Composable
+private fun AboutSection() {
+  val context = LocalContext.current
+  val uris = LocalUriHandler.current
+  val version = remember {
+    val info = context.packageManager.getPackageInfo(context.packageName, 0)
+    "${info.versionName} (${info.longVersionCode})"
+  }
+  Section(
+      "About",
+      footer = "pressbox is free software, under the GNU General Public License v3.0.",
+  ) {
+    Labeled("Version", version)
+    for ((label, url) in
+        listOf(
+            "Source code" to REPOSITORY,
+            "Changelog" to "$REPOSITORY/blob/master/CHANGELOG.md",
+            "License" to "$REPOSITORY/blob/master/LICENSES/GPL-3.0-only.txt",
+            "red-oxide.org" to "https://red-oxide.org",
+        )) {
+      Text(
+          label,
+          color = MaterialTheme.colorScheme.primary,
+          modifier =
+              Modifier.fillMaxWidth()
+                  .clickable(role = Role.Button) { uris.openUri(url) }
+                  .padding(horizontal = 16.dp, vertical = 12.dp),
+      )
     }
   }
 }
