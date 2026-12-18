@@ -15,6 +15,34 @@ The app is versioned on its own; it talks to pressbox servers through API v1
 
 ## [26.0.0] - Unreleased
 
+- The same as the pressbox-darwin iPhone app again:
+  - The feed list and the item lists are grids of tiles with artwork, three
+    across on a phone, and the feed list is in sections by tag. Holding an item
+    opens its menu, which replaces the swipes.
+  - News and Podcasts toggles for every list.
+  - Mark all as read asks first and can be undone for 6 seconds, as can items
+    marked read by scrolling.
+  - Changes made offline are kept on disk and sent later: read, starred,
+    positions, Up Next and episodes finishing.
+  - Downloads: the 10 newest unread episodes automatically, and any episode's
+    audio or video from its page, over Wi-Fi only or cellular too.
+  - Up Next is a sheet, with dragging to reorder and swiping to remove.
+  - An episode's bottom bar is for listening: Play, Up Next, Download and More.
+  - A sleep timer, skip lengths, a default speed and one per podcast, artwork in
+    the player, full-screen video, and video in a small window.
+  - The app reopens on the episode last played, and on the list and item it had
+    open when Android closed it. Items reopen where they were scrolled to, and
+    lists too when going back.
+  - Unread and Up Next widgets, a Quick Settings tile and app shortcuts; and
+    headphones and Android's media controls resume the last episode.
+  - Settings shows whether the server is connected, warns when notifications are
+    off in Android's settings, and has an About section.
+  - Empty lists say why and what to do, and haptics confirm what you do by hand.
+- An episode played again from Up Next leaves it at the end, rather than coming
+  round again.
+- Sheets no longer show over the lock screen.
+- Unit tests for the logic, the API client, the store, the playback service, the
+  downloads and the screens (`just test`), also in CI.
 - The app icon's home plate is filled rather than outlined, as on iOS. The
   themed icon and the notification icon cut the headlines out of the filled
   plate, since they are one color.

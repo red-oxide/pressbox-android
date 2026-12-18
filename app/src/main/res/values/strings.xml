@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<resources>
+  <string name="widget_unread">Unread</string>
+  <string name="widget_unread_description">How many items are unread, and the newest of them.</string>
+  <string name="widget_up_next">Up Next</string>
+  <string name="widget_up_next_description">The episode playing, with play and pause, and what plays after it.</string>
+  <string name="play_pause">Play or pause</string>
+  <string name="skip_forward">Skip forward</string>
+  <string name="skip_back">Skip back</string>
+</resources>

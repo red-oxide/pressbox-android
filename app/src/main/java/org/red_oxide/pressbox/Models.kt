@@ -18,6 +18,12 @@ data class Feed(
     val tags: List<String> = emptyList(),
     val unread: Int,
     val total: Int,
+    /**
+     * How many of [total] and [unread] are podcast episodes; `null` from servers before 26.0, which
+     * don't count them.
+     */
+    val episodes: Int? = null,
+    @SerialName("unread_episodes") val unreadEpisodes: Int? = null,
     @SerialName("last_fetched") val lastFetched: Long? = null,
     @SerialName("last_error") val lastError: String? = null,
     /** Removed from the server config but kept for its starred items. */
@@ -179,11 +185,30 @@ sealed interface Source {
 
   data object Starred : Source
 
-  /** The Up Next queue, in playing order. */
-  data object UpNext : Source
-
   data class OfFeed(val id: String) : Source
 
   /** Every feed with this tag (the server's `tags`, or folders from OPML). */
   data class Tagged(val tag: String) : Source
+
+  /** As text, to reopen the list after Android closes the app; [from] reads it. */
+  val key: String
+    get() =
+        when (this) {
+          All -> "all"
+          Starred -> "starred"
+          is OfFeed -> "feed:$id"
+          is Tagged -> "tag:$tag"
+        }
+
+  companion object {
+    fun from(key: String?): Source? =
+        when {
+          key == null -> null
+          key == "all" -> All
+          key == "starred" -> Starred
+          key.startsWith("feed:") -> OfFeed(key.removePrefix("feed:"))
+          key.startsWith("tag:") -> Tagged(key.removePrefix("tag:"))
+          else -> null
+        }
+  }
 }

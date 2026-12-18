@@ -5,6 +5,7 @@ package org.red_oxide.pressbox
 
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -29,7 +30,7 @@ sealed class ApiException(message: String) : Exception(message) {
 
   class NotFound : ApiException("Not found. The code may be wrong or expired.")
 
-  class Status(code: Int) : ApiException("The server returned HTTP $code.")
+  class Status(val code: Int) : ApiException("The server returned HTTP $code.")
 }
 
 /** Talks to pressboxd's HTTP API. */
@@ -40,7 +41,8 @@ class ApiClient(private val server: String, private val token: String?) {
       explicitNulls = false
     }
 
-    private val http: OkHttpClient =
+    /** Also what downloads are made from (see [DownloadWorker]). */
+    val http: OkHttpClient =
         OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
@@ -126,10 +128,12 @@ class ApiClient(private val server: String, private val token: String?) {
 
   suspend fun feeds(): List<Feed> = decode(send("GET", "/api/v1/feeds"))
 
+  /** A page of a list. [media]: only episodes (true), only the rest (false), or both. */
   suspend fun items(
       source: Source,
       unreadOnly: Boolean,
       search: String? = null,
+      media: Boolean? = null,
       after: NextPage? = null,
       limit: Int = 100,
   ): ItemPage {
@@ -137,8 +141,6 @@ class ApiClient(private val server: String, private val token: String?) {
     when (source) {
       Source.All -> {}
       Source.Starred -> query += "starred" to "true"
-      // Searching from Up Next searches everything.
-      Source.UpNext -> {}
       is Source.OfFeed -> query += "feed" to source.id
       is Source.Tagged -> query += "tag" to source.tag
     }
@@ -147,6 +149,7 @@ class ApiClient(private val server: String, private val token: String?) {
     } else if (unreadOnly && source != Source.Starred) {
       query += "unread" to "true"
     }
+    if (media != null) query += "media" to media.toString()
     when (after) {
       is NextPage.Cursor -> query += "cursor" to after.cursor
       is NextPage.Offset -> query += "offset" to after.offset.toString()
@@ -154,6 +157,10 @@ class ApiClient(private val server: String, private val token: String?) {
     }
     return decode(send("GET", "/api/v1/items", query))
   }
+
+  /** The newest unread episodes (items with media), newest first. */
+  suspend fun unreadEpisodes(limit: Int): List<Item> =
+      items(Source.All, unreadOnly = true, media = true, limit = limit).items
 
   suspend fun item(id: Long): Item = decode(send("GET", "/api/v1/items/$id"))
 
@@ -200,6 +207,19 @@ class ApiClient(private val server: String, private val token: String?) {
 
   suspend fun markFeedRead(feed: String): Int =
       decode<Updated>(send("POST", "/api/v1/feeds/${pathSegment(feed)}/read-all")).updated
+
+  /** Marks every unread item a list shows read, in one request however many pages it has. */
+  suspend fun markRead(list: MarkRead): Int =
+      decode<Updated>(send("POST", "/api/v1/items/read-all", body = encode(list))).updated
+
+  suspend fun submit(change: Change) {
+    when (change) {
+      is Change.Read -> setRead(change.id, change.value)
+      is Change.Starred -> setStarred(change.id, change.value)
+      is Change.Position -> setPosition(change.id, change.seconds)
+      is Change.Queue -> setQueue(change.ids)
+    }
+  }
 
   suspend fun refresh() {
     send("POST", "/api/v1/refresh")
@@ -252,10 +272,17 @@ class ApiClient(private val server: String, private val token: String?) {
           .first()
 }
 
-/** Errors that mean "no connection": show cached data instead of an error. */
-fun Throwable.isOffline(): Boolean =
-    this is java.net.UnknownHostException ||
-        this is java.net.ConnectException ||
-        this is java.net.SocketTimeoutException ||
-        this is java.net.NoRouteToHostException ||
-        (this is IOException && message?.contains("timeout", ignoreCase = true) == true)
+/**
+ * Errors that mean "no connection": show cached data instead of an error. A TLS failure is the
+ * server's problem, not the network's.
+ */
+fun Throwable.isOffline(): Boolean = this is IOException && this !is SSLException
+
+/**
+ * A change that failed this way is worth sending again later: there was no connection, a proxy in
+ * front of the server answered that it is down, or the token has to be renewed first.
+ */
+fun Throwable.isWorthRetrying(): Boolean =
+    isOffline() ||
+        this is ApiException.Unauthorized ||
+        (this is ApiException.Status && code in 502..504)

@@ -37,8 +37,9 @@ just install   # ./gradlew installDebug, onto a connected device
 ```
 
 Android Studio opens the directory as is. CI builds the debug APK and runs lint
-on every change (`.github/workflows/android.yml`) and keeps the APK as a
-workflow artifact.
+on every change (`.github/workflows/android.yml`), with the unit tests
+(`just test`), and keeps the APK and the screens the tests drew as workflow
+artifacts.
 
 `just release` builds a minified release APK, unsigned. Sign it with
 `apksigner`, or add a `signingConfig` to `app/build.gradle.kts` reading a
@@ -54,15 +55,26 @@ shows a code like `K7W-4QX`: approve it on the server with
 [users](https://github.com/red-oxide/pressbox/blob/master/docs/server.md#users).
 "Use a token instead" takes a token from `pressboxctl add-device`.
 
-The feed list has All items, Starred, a Tags section and the feeds, each with
-its unread count; feeds removed from the server's config are listed apart while
-they still have starred items. In an item list, swipe right to toggle read and
-left to toggle the star, or open an article to read it. Every screen keeps its
-controls in a bottom bar, within thumb reach: Settings and Refresh under the
-feeds; Mark all as read, the Unread/All filter and search under the items; star,
-read, share and open in the browser under an article. On a phone, Back (and
-Home, from an article) lead the bar, and the system back gesture works too. On a
-tablet or a wide window the lists and the article sit side by side.
+The feed list and the item lists are grids of tiles, three across on a phone. A
+feed's tile shows its artwork and unread count; an item's shows the episode's
+artwork (else the feed's), its title, feed and age. The feeds are in sections by
+tag: a section's header opens the items of every feed with that tag, and a feed
+with two tags is in both. Feeds removed from the server's config are listed
+apart while they still have starred items. Hold an item to mark it read or
+unread, star it, or add an episode to Up Next.
+
+Every screen keeps its controls in a bottom bar, within thumb reach: Settings
+and Refresh under the feeds; an Unread only toggle and search under the items;
+star, read, share and open in the browser under an article. On a phone, Back
+(and Home, from an article) lead the bar, and the system back gesture works too.
+On a tablet or a wide window the lists and the article sit side by side.
+
+The **News** and **Podcasts** toggles (under the feeds, All items and Starred)
+show only news, only podcast episodes, or both, in every list, with unread
+counts to match. The unread notification and the widgets count everything.
+
+**Mark all as read** is in the More menu at the top of an item list, and asks
+first. Afterwards, Undo is there for 6 seconds: nothing is sent until then.
 
 Settings also has:
 
@@ -83,43 +95,75 @@ server's version.
 
 Opened articles, and the content of up to 30 unread items per refresh, are saved
 for offline reading. Articles are shown with JavaScript off, and links open in
-your browser. The token is encrypted with a key in the Android Keystore that
+your browser; an item reopens where you had scrolled to. The token is encrypted with a key in the Android Keystore that
 can't leave the device, and the app's data is excluded from backups and device
 transfers.
 
 ### Podcasts
 
 Podcast episodes (items with audio or video) are marked in the list: a waveform,
-a half circle once started, a speaker while playing. Their article has Play (or
-"Resume from 12:34"), Video when there is one, and buttons for the chapters and
-transcript. Opening an episode doesn't mark it read; playing it to the end (or
+a half circle once started, a speaker while playing. An episode's bottom bar has
+Play (resuming where it was left), Up Next, Download, and More: Watch video,
+Chapters and Transcript when it has them, then star, read, share and open in the
+browser. Opening an episode doesn't mark it read; playing it to the end (or
 stopping in its last 30 seconds) does.
 
 Episodes play in a Media3 (ExoPlayer) media session service, so they keep
 playing with the screen off or the app closed, and the notification, lock
 screen, headphones and Bluetooth controls work. While one plays, a bar sits
-along the bottom; tap it for the full player: video (with Media3's full-screen
-button), a scrubber, back 10 / forward 30 seconds, previous and next chapter,
-the speed (1× to 2×, and 0.75×, keeping the pitch), the chapters and the
-transcript, which follows along and jumps where you tap.
+along the bottom of every screen but an episode's own; tap it for the full
+player: artwork or video (full screen, or in a small window when you leave the
+app), a scrubber, back and forward, previous and next chapter, the speed (1× to
+2×, and 0.75×, keeping the pitch), a sleep timer (15 to 60 minutes, or the end
+of the episode), the chapters, the transcript, which follows along and jumps
+where you tap, and, on Android 14 and later, where the sound goes.
 
-The service saves the position on the server every 15 seconds and on pause, so
-playback resumes where you left off here or in any other pressbox client, even
-if the app's screens were closed while it played.
+Settings › Podcasts sets how far the skip buttons jump (also in the
+notification) and the speed. Each podcast keeps its own speed once you change it
+in the player.
 
-Up Next (needs a pressbox server with a queue) lists the episodes to play one
-after another, under Starred in the feed list. Hold an episode in a list for
-Play next, Play last or Remove from Up Next (and, in Up Next, Move up and Move
-down), or use the button above its article. When an episode ends, the first one
+The position is saved on the server every 15 seconds and on pause, so playback
+resumes where you left off here or in any other pressbox client. The app reopens
+on the episode last played, paused.
+
+**Up Next** (needs a pressbox server with a queue) is the episodes to play one
+after another, beside Starred in the feed list and in the player: tap one to
+play it, drag to reorder, swipe to remove. When an episode ends, the first one
 in Up Next starts without a gap, resuming where it was left, and the finished
 one leaves Up Next. The queue is kept on the server, so every pressbox client
 shares it.
+
+### Downloads
+
+Episodes can be saved to play without a connection. The audio of the 10 newest
+unread episodes downloads by itself as they come in (turn it off in Settings),
+and any episode's audio or video downloads from its bottom bar, which also shows
+the progress and removes it. Downloads carry on with the app closed.
+
+Settings › Downloads chooses **Wi-Fi only** (the default) or **Wi-Fi and
+cellular**, shows the space used, and removes everything. A download is removed
+once its episode is finished or read (here or in any other client), and an
+automatic one once it is no longer among the 10 newest unread. Streams (HLS)
+can't be saved, so an episode that only has one plays online.
+
+### Widgets and system controls
+
+- **Unread** widget: the unread count, and with more room the newest unread
+  items; tap one to open it.
+- **Up Next** widget: the episode playing, or the one last played, with a
+  play/pause button that works without opening the app, and what plays next.
+- A **Play or pause** tile for Quick Settings.
+- Play or pause, Skip forward and Skip back as shortcuts on the app's icon,
+  which automation apps can run too.
+- Headphones and Android's own media controls resume the last episode with the
+  app closed.
 
 ## Development
 
 ```sh
 just           # list the recipes
 just fmt       # ktfmt and the other formatters (devfmt's treefmt setup)
+just test      # unit tests, on the JVM (Robolectric draws the screens)
 just lint      # Android lint
 just verify    # check formatting, then nix flake check (formatting, reuse lint)
 just update    # relock the Nix pins (tack)
@@ -130,15 +174,24 @@ Nix inputs are pinned with [tack](https://github.com/manic-systems/tack) in
 `update-pins` workflow relocks them daily and commits the new lock to master.
 
 | File | What it does |
-| ------------------- | ------------------------------------------------------- |
+| -------------------------- | ------------------------------------------------------------ |
 | `Models.kt` | JSON shapes of the API |
 | `ApiClient.kt` | HTTP client (OkHttp, kotlinx.serialization) |
-| `Store.kt` | App state shared by every screen |
+| `Store.kt` | App state, shared by the screens, the player, the widgets |
+| `Outbox.kt` | Changes waiting for the server |
+| `Shows.kt` | News, podcasts or both |
 | `Cache.kt` | The offline snapshot on disk |
 | `TokenStore.kt` | The token, encrypted with a Keystore key |
-| `Unread.kt` | The unread count notification and its background worker |
-| `MainActivity.kt` | Layout (stacked or side by side) and the lock |
+| `Playback.kt` | What plays, and its controls |
+| `PlaybackService.kt` | The player, behind a media session |
+| `Downloads.kt` | Episodes saved on the device, and the job that does it |
+| `Unread.kt` | The unread notification, and the background refresh |
+| `Widgets.kt` | The home screen widgets (Glance) |
+| `SystemControls.kt` | The Quick Settings tile and the icon's shortcuts |
+| `MainActivity.kt` | Layout (stacked or side by side), the lock, the video window |
 | `*Screen.kt` | Feeds, items, article and settings |
+| `Tiles.kt` | The tiles of the feed and item lists |
+| `PlayerUi.kt`, `UpNext.kt` | The mini player, the full player and Up Next |
 | `BottomControls.kt` | The bottom bar and status banners |
 | `Theme.kt` | Birdland colors |
 

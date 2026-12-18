@@ -22,6 +22,10 @@ install:
 release:
     ./gradlew assembleRelease
 
+# Run the unit tests (on the JVM, no device needed)
+test:
+    ./gradlew testDebugUnitTest
+
 # Run Android lint
 lint:
     ./gradlew lint

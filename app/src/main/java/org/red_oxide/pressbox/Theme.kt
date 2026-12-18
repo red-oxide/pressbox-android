@@ -34,13 +34,18 @@ data class Palette(
     val error: Color,
     /** base0A: stars. */
     val star: Color,
-    /** base0B: the read/unread swipe action. */
+    /** base0B: a server that's connected, in Settings. */
     val read: Color,
     /** base0D: links in articles. */
     val link: Color,
+    /**
+     * Tiles without artwork: the accent in light mode, and in dark mode a lighter one, which isn't
+     * a Birdland slot (as in the iOS app).
+     */
+    val tile: Color,
 )
 
-private val Light =
+internal val Light =
     Palette(
         background = Color(0xFFF4EFE4),
         text = Color(0xFF26231F),
@@ -50,9 +55,10 @@ private val Light =
         star = Color(0xFF7A611D),
         read = Color(0xFF3B7048),
         link = Color(0xFF7F5530),
+        tile = Color(0xFFB83C00),
     )
 
-private val Dark =
+internal val Dark =
     Palette(
         background = Color(0xFF0B0B0B),
         text = Color(0xFFE5DFD2),
@@ -62,6 +68,7 @@ private val Dark =
         star = Color(0xFFD4AD4C),
         read = Color(0xFF4F8F6A),
         link = Color(0xFFD98B45),
+        tile = Color(0xFFEF7036),
     )
 
 val LocalPalette = staticCompositionLocalOf { Dark }

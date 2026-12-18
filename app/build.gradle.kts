@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
 // SPDX-License-Identifier: GPL-3.0-only
 
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -43,6 +44,12 @@ android {
   buildFeatures { compose = true }
 
   lint { warningsAsErrors = false }
+
+  testOptions.unitTests {
+    // Robolectric runs the tests of the store and the screens on the JVM.
+    isIncludeAndroidResources = true
+    all { it.testLogging.exceptionFormat = TestExceptionFormat.FULL }
+  }
 }
 
 kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
@@ -56,14 +63,22 @@ dependencies {
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.tooling.prev)
   implementation(libs.androidx.core.ktx)
+  implementation(libs.androidx.glance.appwidget)
   implementation(libs.androidx.lifecycle.runtime)
-  implementation(libs.androidx.lifecycle.viewmodel)
   implementation(libs.androidx.work.runtime)
+  implementation(libs.coil.compose)
+  implementation(libs.coil.network.okhttp)
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.media3.exoplayer)
   implementation(libs.media3.exoplayer.hls)
   implementation(libs.media3.session)
   implementation(libs.media3.ui)
   implementation(libs.okhttp)
+  debugImplementation(libs.androidx.compose.ui.test.mf)
   debugImplementation(libs.androidx.compose.ui.tooling)
+  testImplementation(libs.androidx.compose.ui.test.junit4)
+  testImplementation(libs.androidx.work.testing)
+  testImplementation(libs.junit)
+  testImplementation(libs.mockwebserver)
+  testImplementation(libs.robolectric)
 }
