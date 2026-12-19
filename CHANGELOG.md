@@ -29,6 +29,10 @@ The app is versioned on its own; it talks to pressbox servers through API v1
   - Changes made offline are sent with the time they were made, so they don't
     undo newer ones from another device.
 - Mark all as read leaves items that arrived after the list was shown unread.
+- Mark all as read is kept while offline, like other changes. With pressbox
+  26.1.0 or later, items marked unread after it stay unread.
+- Changes are kept, and sent later, after any server error or failed secure
+  connection, not only some. They are dropped only if the server refuses them.
 - The app shows the server's reason when it refuses something. When pairing is
   turned off it says how to get a token instead.
 - The same as the pressbox-darwin iPhone app again:

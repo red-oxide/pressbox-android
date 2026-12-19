@@ -646,6 +646,8 @@ class Store(
     // A Mark all as read still waiting out its toast goes to the server first, so the items come
     // back read.
     commitMarkAll(thenReload = false)
+    // So does one that couldn't be sent before.
+    if (outbox.markAll.isNotEmpty()) flushOutbox()
     loads += 1
     val load = loads
     val before = since
@@ -836,7 +838,7 @@ class Store(
     val unread = items.filter { !it.read && affected(it) }.map { it.id }.toSet()
     // Not from a search, which isn't what is marked.
     val newest = if (search == null) items.firstOrNull()?.id else null
-    val list = MarkRead(source, media, from = newest)
+    val list = MarkRead(source, media, from = newest, at = System.currentTimeMillis() / 1000)
     pendingMarkAll = PendingMarkAll(list, marked, unread, queue, latestUnread)
     feeds = feeds.map { if (it.id in marked) it.allRead(media) else it }
     items = items.map { if (it.id in unread) it.copy(read = true) else it }
@@ -853,14 +855,15 @@ class Store(
   }
 
   /**
-   * Sends a Mark all as read that was waiting for its toast to go, then (with [thenReload])
-   * reloads, for the server's counts.
+   * Sends a Mark all as read that was waiting for its toast to go (or keeps it, like other changes,
+   * until the server can be reached), then (with [thenReload]) reloads, for the server's counts.
    */
   private suspend fun commitMarkAll(thenReload: Boolean = true) {
     val pending = pendingMarkAll ?: return
     pendingMarkAll = null
     if (undoable?.kind == Undoable.Kind.MarkAll) hideUndo()
-    scope.async { run { api.markRead(pending.list) } }.await()
+    keep(outbox.withoutRead(pending.items, pending.list.at ?: 0))
+    send(Change.MarkAll(pending.list))
     if (thenReload) reload()
   }
 

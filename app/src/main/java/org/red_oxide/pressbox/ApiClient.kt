@@ -272,6 +272,7 @@ class ApiClient(private val server: String, private val token: String?) {
       is Change.Starred -> setStarred(change.id, change.value, at)
       is Change.Position -> setPosition(change.id, change.seconds, at)
       is Change.Queue -> setQueue(change.ids, at)
+      is Change.MarkAll -> markRead(change.list)
     }
   }
 
@@ -409,10 +410,17 @@ class ApiClient(private val server: String, private val token: String?) {
 fun Throwable.isOffline(): Boolean = this is IOException && this !is SSLException
 
 /**
- * A change that failed this way is worth sending again later: there was no connection, a proxy in
- * front of the server answered that it is down, or the token has to be renewed first.
+ * The server never took the change that was sent: it couldn't be reached, is down or busy, or wants
+ * this device to sign in again. Sending it later may work, as it won't for one the server looked at
+ * and refused.
  */
 fun Throwable.isWorthRetrying(): Boolean =
-    isOffline() ||
-        this is ApiException.Unauthorized ||
-        (this is ApiException.Status && code in 502..504)
+    when (this) {
+      is IOException,
+      is ApiException.Unauthorized,
+      is ApiException.NotConfigured,
+      is ApiException.InvalidServer -> true
+      is ApiException.Status -> code == 408 || code == 429 || code >= 500
+      is ApiException.Refused -> code == 408 || code == 429
+      else -> false
+    }

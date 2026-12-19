@@ -69,6 +69,41 @@ class OutboxTest {
   }
 
   @Test
+  fun outboxKeepsMarkAllAsRead() {
+    val all = Change.MarkAll(MarkRead(Source.All, media = null, from = 9, at = 500))
+    val outbox =
+        Outbox()
+            .with(Change.Read(1, false), at = 400)
+            .with(Change.Read(2, false), at = 600)
+            .with(Change.Read(3, false), at = 400)
+            .withoutRead(setOf(1, 2), time = 500)
+            .with(all)
+            .with(all)
+    assertEquals(
+        "first, and without what it overrides",
+        listOf(all, Change.Read(2, false), Change.Read(3, false)),
+        outbox.changes,
+    )
+    assertTrue(outbox.without(all).markAll.isEmpty())
+  }
+
+  @Test
+  fun changesAreKeptUnlessRefused() {
+    for (error in
+        listOf(
+            java.net.UnknownHostException(),
+            javax.net.ssl.SSLException("no"),
+            ApiException.Unauthorized(),
+            ApiException.Status(500),
+            ApiException.Status(408),
+            ApiException.Refused(429, "slow down"),
+        )) assertTrue("$error", error.isWorthRetrying())
+    for (error in listOf(ApiException.NotFound(), ApiException.Refused(400, "no"))) {
+      assertFalse("$error", error.isWorthRetrying())
+    }
+  }
+
+  @Test
   fun roundTripsThroughJson() {
     val outbox = Outbox().with(Change.Read(1, true)).with(Change.Queue(listOf(2)))
     val text = ApiClient.json.encodeToString(Outbox.serializer(), outbox)
