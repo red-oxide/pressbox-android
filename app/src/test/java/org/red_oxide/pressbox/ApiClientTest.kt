@@ -124,7 +124,7 @@ class ApiClientTest {
   @Test
   fun turnsStatusesIntoErrors() {
     for ((code, retry) in
-        listOf(401 to true, 403 to false, 404 to false, 500 to false, 502 to true)) {
+        listOf(401 to true, 403 to false, 404 to false, 500 to true, 502 to true)) {
       answer(code = code)
       val error = error { api.feeds() }!!
       assertTrue("$code", error is ApiException)

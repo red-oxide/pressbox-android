@@ -5,7 +5,7 @@ package org.red_oxide.pressbox
 
 import kotlinx.serialization.Serializable
 
-/** A change to an item (or Up Next) that is sent to the server. */
+/** A change to an item (or Up Next, or a whole list) that is sent to the server. */
 sealed interface Change {
   data class Read(val id: Long, val value: Boolean) : Change
 
@@ -15,6 +15,9 @@ sealed interface Change {
 
   /** The whole Up Next queue, in order. */
   data class Queue(val ids: List<Long>) : Change
+
+  /** Mark all as read. */
+  data class MarkAll(val list: MarkRead) : Change
 }
 
 /**
@@ -33,13 +36,24 @@ data class Outbox(
     val queue: List<Long>? = null,
     /** When each change was made, in Unix seconds, by [key]. */
     val times: Map<String, Long> = emptyMap(),
+    /**
+     * Lists marked read, sent first: what was done to their items after that comes after it. They
+     * have their time themselves.
+     */
+    val markAll: List<MarkRead> = emptyList(),
 ) {
   val isEmpty: Boolean
-    get() = read.isEmpty() && starred.isEmpty() && positions.isEmpty() && queue == null
+    get() =
+        read.isEmpty() &&
+            starred.isEmpty() &&
+            positions.isEmpty() &&
+            queue == null &&
+            markAll.isEmpty()
 
   val changes: List<Change>
     get() =
-        read.map { Change.Read(it.key, it.value) } +
+        markAll.map { Change.MarkAll(it) } +
+            read.map { Change.Read(it.key, it.value) } +
             starred.map { Change.Starred(it.key, it.value) } +
             positions.map { Change.Position(it.key, it.value) } +
             listOfNotNull(queue?.let { Change.Queue(it) })
@@ -50,6 +64,7 @@ data class Outbox(
         is Change.Starred -> "starred ${change.id}"
         is Change.Position -> "position ${change.id}"
         is Change.Queue -> "queue"
+        is Change.MarkAll -> "markAll"
       }
 
   /** When [change] was made, if that is known. */
@@ -62,6 +77,7 @@ data class Outbox(
         is Change.Starred -> copy(starred = starred + (change.id to change.value))
         is Change.Position -> copy(positions = positions + (change.id to change.seconds))
         is Change.Queue -> copy(queue = change.ids)
+        is Change.MarkAll -> copy(markAll = markAll - change.list + change.list)
       }.copy(times = times + (key(change) to at))
 
   /** Without any kept change of the same kind for the same item: [change] replaces it. */
@@ -71,7 +87,19 @@ data class Outbox(
         is Change.Starred -> copy(starred = starred - change.id)
         is Change.Position -> copy(positions = positions - change.id)
         is Change.Queue -> copy(queue = null)
+        is Change.MarkAll -> copy(markAll = markAll - change.list)
       }.copy(times = times - key(change))
+
+  /**
+   * Without whether these items were read, if that was set by [time] (Unix seconds): they have been
+   * marked read with the rest of a list since.
+   */
+  fun withoutRead(ids: Set<Long>, time: Long): Outbox =
+      read.entries
+          .filter { it.key in ids }
+          .map { Change.Read(it.key, it.value) }
+          .filter { (time(it) ?: 0) <= time }
+          .fold(this) { outbox, change -> outbox.supersededBy(change) }
 
   /** Without [change], once it has been sent, unless a newer one of its kind was kept meanwhile. */
   fun without(change: Change): Outbox = if (change in changes) supersededBy(change) else this

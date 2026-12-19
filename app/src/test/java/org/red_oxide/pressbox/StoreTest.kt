@@ -8,6 +8,7 @@ import android.content.Context
 import androidx.core.content.edit
 import androidx.work.testing.WorkManagerTestInitHelper
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -84,7 +85,8 @@ class StoreTest {
     waitUntil("tried") { store.outbox.changes.size == 2 && store.serverProblem != null }
     assertTrue("shown at once", item(1).read)
     // Written to disk by another thread.
-    waitUntil("kept") { Cache.loadOutbox(app).changes.size == 2 }
+    runBlocking { Cache.settled() }
+    assertEquals(2, Cache.loadOutbox(app).changes.size)
 
     store = open()
     assertTrue("kept changes show in what was saved", store.item(1)?.read != false)
@@ -117,12 +119,33 @@ class StoreTest {
 
     pass(Store.UNDO_MS + 1)
     waitUntil("sent") { server.changes.any { "read-all" in it } }
-    assertEquals(
+    assertTrue(
         "from the newest item shown, so later ones stay unread",
-        """POST /api/v1/items/read-all {"unread":true,"from":1}""",
-        server.changes.single(),
+        server.changes
+            .single()
+            .startsWith("""POST /api/v1/items/read-all {"unread":true,"from":1,"at":"""),
     )
     assertNull(store.undoable)
+  }
+
+  @Test
+  fun markAllAsReadIsKeptWhileOffline() {
+    server.failing = 502
+    store.scope.launch { store.markAllRead() }
+    waitUntil("marked") { store.undoable != null }
+    store.dismissUndo()
+    // Tried, and the reload after it, so only the next store is left to send it.
+    waitUntil("tried") { store.errorMessage != null }
+    runBlocking { Cache.settled() }
+    assertEquals(1, Cache.loadOutbox(app).markAll.size)
+
+    store = open()
+    server.failing = null
+    store.select(Source.All)
+    load()
+    assertTrue(store.outbox.isEmpty)
+    assertEquals(1, server.changes.count { "read-all" in it })
+    assertTrue("read there too", store.items.isEmpty())
   }
 
   @Test

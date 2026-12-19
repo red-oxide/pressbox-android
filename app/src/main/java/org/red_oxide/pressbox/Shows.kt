@@ -71,16 +71,23 @@ data class MarkRead(
     val media: Boolean? = null,
     /** Only this item and older ones, so any that arrived since stay unread. */
     val from: Long? = null,
+    /**
+     * When this was done, in Unix seconds: items marked unread since stay unread (pressbox 26.1
+     * on).
+     */
+    val at: Long? = null,
 ) {
   constructor(
       source: Source,
       media: Boolean?,
       from: Long? = null,
+      at: Long? = null,
   ) : this(
       feed = (source as? Source.OfFeed)?.id,
       tag = (source as? Source.Tagged)?.tag,
       unread = true,
       media = media,
       from = from,
+      at = at,
   )
 }

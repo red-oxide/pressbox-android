@@ -9,6 +9,7 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 
 /**
@@ -41,6 +42,9 @@ object Cache {
    */
   private fun outboxFile(context: Context) =
       AtomicFile(File(context.filesDir, "pressbox-outbox.json"))
+
+  /** Returns once everything saved so far is on disk. Reading a file being saved can undo that. */
+  suspend fun settled() = withContext(writer) {}
 
   fun load(context: Context): Snapshot? =
       try {
