@@ -103,9 +103,10 @@ fun FeedListScreen(store: Store) {
         store.queue?.let { queue ->
           item(key = "upnext") {
             Tile(
+                store,
                 "Up Next",
                 Icons.AutoMirrored.Outlined.PlaylistPlay,
-                image = null,
+                picture = null,
                 modifier = Modifier.clickable(role = Role.Button) { showUpNext = true },
             ) {
               TileBadge(queue.size, "queued")
@@ -242,7 +243,7 @@ private fun FeedTile(store: Store, feed: Feed, unread: Int, modifier: Modifier =
           if (feed.hasEpisodes && !feed.hasNews) Icons.Outlined.Headphones
           else Icons.Outlined.Newspaper,
       unread = unread,
-      image = feed.image,
+      picture = store.artwork(feed),
       error = feed.lastError,
       modifier = modifier,
   )
@@ -256,14 +257,15 @@ private fun SourceTile(
     title: String,
     icon: ImageVector,
     unread: Int = 0,
-    image: String? = null,
+    picture: Picture? = null,
     error: String? = null,
     modifier: Modifier = Modifier,
 ) {
   Tile(
+      store,
       title,
       icon,
-      image,
+      picture,
       modifier = modifier.clickable(role = Role.Button) { store.select(source) },
       selected = store.source == source,
   ) {

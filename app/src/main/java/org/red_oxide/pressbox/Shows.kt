@@ -69,14 +69,18 @@ data class MarkRead(
     val tag: String? = null,
     val unread: Boolean,
     val media: Boolean? = null,
+    /** Only this item and older ones, so any that arrived since stay unread. */
+    val from: Long? = null,
 ) {
   constructor(
       source: Source,
       media: Boolean?,
+      from: Long? = null,
   ) : this(
       feed = (source as? Source.OfFeed)?.id,
       tag = (source as? Source.Tagged)?.tag,
       unread = true,
       media = media,
+      from = from,
   )
 }

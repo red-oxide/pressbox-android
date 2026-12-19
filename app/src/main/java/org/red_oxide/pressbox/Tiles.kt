@@ -32,13 +32,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
 
 // Tiles for the feed list and the item lists: a grid that fits as many columns
 // as the width allows, three on a phone and more on a tablet.
@@ -53,14 +51,16 @@ object Tiles {
 }
 
 /**
- * A square tile with its text on it: the [image] with the text over a shade at the bottom, or, with
- * no image (until it loads, or if it can't), an orange tile with a large [icon] over the text.
+ * A square tile with its text on it: the [picture] with the text over a shade at the bottom, or,
+ * with no picture (until it loads, or if it can't), an orange tile with a large [icon] over the
+ * text.
  */
 @Composable
 fun Tile(
+    store: Store,
     title: String,
     icon: ImageVector,
-    image: String?,
+    picture: Picture?,
     modifier: Modifier = Modifier,
     /** A line above the title: an item's feed and age. */
     detail: String? = null,
@@ -73,7 +73,7 @@ fun Tile(
     corners: @Composable BoxScope.() -> Unit = {},
 ) {
   val palette = Theme.palette
-  var loaded by remember(image) { mutableStateOf(false) }
+  var loaded by remember(picture) { mutableStateOf(false) }
   Box(
       Modifier.clip(Tiles.shape)
           .then(modifier)
@@ -89,16 +89,7 @@ fun Tile(
           modifier = Modifier.align(Alignment.TopCenter).padding(top = 18.dp).size(34.dp),
       )
     }
-    if (image != null) {
-      AsyncImage(
-          model = image,
-          contentDescription = null,
-          contentScale = ContentScale.Crop,
-          onSuccess = { loaded = true },
-          onError = { loaded = false },
-          modifier = Modifier.fillMaxSize(),
-      )
-    }
+    PictureImage(store, picture, Modifier.fillMaxSize(), onLoaded = { loaded = it })
     Column(
         Modifier.align(Alignment.BottomStart)
             .fillMaxWidth()

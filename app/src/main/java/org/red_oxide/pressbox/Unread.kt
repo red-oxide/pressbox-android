@@ -126,7 +126,7 @@ class RefreshWorker(context: Context, params: WorkerParameters) : CoroutineWorke
   override suspend fun doWork(): Result {
     withContext(Dispatchers.Main) {
       val store = applicationContext.store
-      if (store.isConfigured) store.reload(prefetch = false)
+      if (store.isConfigured) store.sync(prefetch = false)
     }
     return Result.success()
   }

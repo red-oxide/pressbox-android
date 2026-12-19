@@ -31,6 +31,8 @@ data class Outbox(
      * The latest Up Next queue, sent after the rest: the server takes items marked read out of it.
      */
     val queue: List<Long>? = null,
+    /** When each change was made, in Unix seconds, by [key]. */
+    val times: Map<String, Long> = emptyMap(),
 ) {
   val isEmpty: Boolean
     get() = read.isEmpty() && starred.isEmpty() && positions.isEmpty() && queue == null
@@ -42,14 +44,25 @@ data class Outbox(
             positions.map { Change.Position(it.key, it.value) } +
             listOfNotNull(queue?.let { Change.Queue(it) })
 
+  private fun key(change: Change): String =
+      when (change) {
+        is Change.Read -> "read ${change.id}"
+        is Change.Starred -> "starred ${change.id}"
+        is Change.Position -> "position ${change.id}"
+        is Change.Queue -> "queue"
+      }
+
+  /** When [change] was made, if that is known. */
+  fun time(change: Change): Long? = times[key(change)]
+
   /** Keeps [change] to send later, replacing any earlier one of its kind. */
-  fun with(change: Change): Outbox =
+  fun with(change: Change, at: Long = System.currentTimeMillis() / 1000): Outbox =
       when (change) {
         is Change.Read -> copy(read = read + (change.id to change.value))
         is Change.Starred -> copy(starred = starred + (change.id to change.value))
         is Change.Position -> copy(positions = positions + (change.id to change.seconds))
         is Change.Queue -> copy(queue = change.ids)
-      }
+      }.copy(times = times + (key(change) to at))
 
   /** Without any kept change of the same kind for the same item: [change] replaces it. */
   fun supersededBy(change: Change): Outbox =
@@ -58,7 +71,7 @@ data class Outbox(
         is Change.Starred -> copy(starred = starred - change.id)
         is Change.Position -> copy(positions = positions - change.id)
         is Change.Queue -> copy(queue = null)
-      }
+      }.copy(times = times - key(change))
 
   /** Without [change], once it has been sent, unless a newer one of its kind was kept meanwhile. */
   fun without(change: Change): Outbox = if (change in changes) supersededBy(change) else this

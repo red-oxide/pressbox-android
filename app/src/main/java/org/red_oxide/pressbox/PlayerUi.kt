@@ -64,7 +64,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -74,7 +73,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
-import coil3.compose.AsyncImage
 import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -282,7 +280,9 @@ fun NowPlaying(store: Store) {
       if (playback.isVideo) {
         VideoSurface(store, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
       } else {
-        Artwork(playback.chapter?.image ?: store.artwork(item))
+        // A chapter's is only where the chapters file says.
+        val chapter = playback.chapter?.image?.let { Picture(copy = null, original = it) }
+        Artwork(store, chapter ?: store.artwork(item))
       }
       Text(
           item.title,
@@ -441,7 +441,7 @@ private fun OutputButton() {
 
 /** The episode's (or its chapter's) artwork, or the feed's. */
 @Composable
-private fun Artwork(image: String?) {
+private fun Artwork(store: Store, picture: Picture?) {
   Box(
       Modifier.widthIn(max = 280.dp)
           .fillMaxWidth()
@@ -456,12 +456,7 @@ private fun Artwork(image: String?) {
         tint = Theme.palette.mutedText,
         modifier = Modifier.size(64.dp),
     )
-    AsyncImage(
-        model = image,
-        contentDescription = null,
-        contentScale = ContentScale.Crop,
-        modifier = Modifier.fillMaxSize(),
-    )
+    PictureImage(store, picture, Modifier.fillMaxSize())
   }
 }
 

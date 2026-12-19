@@ -116,7 +116,12 @@ class StoreTest {
     assertTrue("nothing sent yet", server.changes.isEmpty())
 
     pass(Store.UNDO_MS + 1)
-    waitUntil("sent") { server.changes.count { "read-all" in it } == 3 }
+    waitUntil("sent") { server.changes.any { "read-all" in it } }
+    assertEquals(
+        "from the newest item shown, so later ones stay unread",
+        """POST /api/v1/items/read-all {"unread":true,"from":1}""",
+        server.changes.single(),
+    )
     assertNull(store.undoable)
   }
 
@@ -180,6 +185,90 @@ class StoreTest {
     assertNull(store.playback.mediaItem(item(1), video = false))
     store.playback.updateDefaultSpeed(1.5f)
     assertEquals(1.5f, store.playback.speedOf("pod"))
+  }
+
+  private fun sync() {
+    var done = false
+    store.scope.launch {
+      store.sync(prefetch = false)
+      done = true
+    }
+    waitUntil("synced") { done }
+  }
+
+  @Test
+  fun mergesWhatChangedElsewhere() {
+    server.modern = true
+    load()
+    server.readElsewhere(2)
+    server.changed(2, starred = true)
+    sync()
+    assertEquals(listOf("n1"), server.since)
+    assertTrue("stays, but read", item(2).read && item(2).starred)
+    assertEquals("counted again", 6, store.totalUnread)
+
+    // An episode that is gone, and another order of Up Next.
+    server.news +=
+        """{"items":[],"removed":[13],"queue":[14],"next":"n3","more":false,"reset":false}"""
+    sync()
+    assertEquals("n2", server.since.last())
+    assertTrue(store.items.none { it.id == 13L })
+    assertEquals(listOf(14L), store.queue?.map { it.id })
+
+    // What was done here and not sent yet stands.
+    server.failing = 502
+    store.setReadAsync(item(1), true)
+    waitUntil("kept") { !store.outbox.isEmpty && store.serverProblem != null }
+    val kept = store.outbox.applyTo(item(1).copy(read = false))
+    assertTrue(kept.read)
+    server.failing = null
+    sync()
+    assertTrue(store.outbox.isEmpty)
+    assertTrue("sent with its time", server.changes.last().contains(""""at":"""))
+  }
+
+  @Test
+  fun startsOverWhenTheServerCantSay() {
+    server.modern = true
+    load()
+    server.readElsewhere(1)
+    server.news += """{"items":[],"removed":[],"next":"n9","more":false,"reset":true}"""
+    sync()
+    assertFalse("loaded again, unread only", store.items.any { it.id == 1L })
+    server.modern = false
+    server.readElsewhere(2)
+    sync()
+    assertFalse("an older server", store.items.any { it.id == 2L })
+  }
+
+  @Test
+  fun comingBackDropsWhatWasRead() {
+    server.modern = true
+    load()
+    server.readElsewhere(3)
+    server.changed(3)
+    store.scope.launch { store.catchUp() }
+    waitUntil("caught up") { store.items.none { it.id == 3L } }
+    assertEquals(6, store.items.size)
+  }
+
+  @Test
+  fun artworkIsTheServersIfItHasIt() {
+    val blog = store.feeds.first { it.id == "blog" }
+    assertNull(store.artwork(blog))
+    val pictures = server.url + "api/v1/images/"
+    assertEquals(
+        Picture(copy = pictures + "ab", original = "o"),
+        store.artwork(blog.copy(imageId = "ab", image = "o")),
+    )
+    assertNull("an older server", store.artwork(item(11))?.copy)
+  }
+
+  @Test
+  fun signingOutTellsTheServer() {
+    store.signOut()
+    assertFalse(store.isConfigured)
+    waitUntil("told") { server.changes.any { it == "DELETE /api/v1/me" } }
   }
 
   @Test

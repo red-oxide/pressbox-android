@@ -22,6 +22,8 @@ data class Snapshot(
     val articles: Map<Long, Item> = emptyMap(),
     /** The Up Next queue; `null` if the server has none. */
     val queue: List<Item>? = null,
+    /** Where to ask the server for changes since all this. */
+    val since: String? = null,
 )
 
 object Cache {
