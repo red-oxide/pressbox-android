@@ -58,6 +58,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.LifecycleStartEffect
 import kotlinx.coroutines.launch
 
 class MainActivity : FragmentActivity() {
@@ -79,7 +80,7 @@ class MainActivity : FragmentActivity() {
             store.playback.onStart()
             if (store.isConfigured) {
               store.scope.launch {
-                store.reload()
+                store.catchUp()
                 // After reloading: the position saved on the server is the latest.
                 store.playback.restore()
               }
@@ -105,6 +106,11 @@ class MainActivity : FragmentActivity() {
     }
     setContent {
       PressboxTheme {
+        // Hears of changes while the app is open, on whichever server it uses.
+        LifecycleStartEffect(store.server, store.token) {
+          val following = store.scope.launch { store.followChanges() }
+          onStopOrDispose { following.cancel() }
+        }
         // Keep the app's content out of the recent apps screen while locking.
         LaunchedEffect(store.lockEnabled) {
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

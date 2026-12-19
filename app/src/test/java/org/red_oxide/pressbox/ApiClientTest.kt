@@ -3,6 +3,7 @@
 
 package org.red_oxide.pressbox
 
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -132,6 +133,51 @@ class ApiClientTest {
     }
     server.close()
     assertTrue(error { api.feeds() }!!.isOffline())
+  }
+
+  @Test
+  fun tellsTheServersReason() {
+    answer("""{"error":"pairing is turned off on this server"}""", code = 403)
+    val error = error { api.pairStart("phone") }
+    assertTrue(error is ApiException.Refused && error.code == 403)
+    assertEquals("Pairing is turned off on this server.", error?.message)
+  }
+
+  @Test
+  fun saysWhenAChangeWasMade() = runBlocking {
+    val change = Change.Read(1, true)
+    val outbox = Outbox().with(change, at = 700)
+    answer()
+    api.submit(change, outbox.time(change))
+    assertEquals("""{"value":true,"at":700}""", request().body?.utf8())
+    assertNull(outbox.without(change).time(change))
+  }
+
+  @Test
+  fun hearsOfChanges() = runBlocking {
+    answer(": hello\n\nevent: change\ndata: {}\n\n")
+    assertEquals(1, api.events().toList().size)
+    assertEquals("/api/v1/events", request().url.encodedPath)
+    answer(code = 404)
+    assertTrue(error { api.events().collect {} } is ApiException.NotFound)
+  }
+
+  @Test
+  fun devicesAndFeedRequests() = runBlocking {
+    answer("""[{"name":"my phone","user":"chris","created":0,"last_seen":5}]""")
+    assertEquals(5L, api.devices().single().lastSeen)
+    request()
+    answer(code = 204)
+    api.removeDevice("my phone/2?")
+    val removed = request()
+    assertEquals("DELETE", removed.method)
+    assertEquals("/api/v1/devices/my%20phone%2F2%3F", removed.url.encodedPath)
+    answer(FakePressbox.REQUEST)
+    assertEquals("X Files", api.requestFeed("x.example").feeds.single().title)
+    assertEquals("""{"url":"x.example"}""", request().body?.utf8())
+    answer(code = 404)
+    assertNull(api.changes("n1"))
+    assertEquals(mapOf("since" to "n1"), request().query)
   }
 
   @Test

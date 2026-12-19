@@ -32,6 +32,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material3.AlertDialog
@@ -83,6 +84,14 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(store: Store) {
   val palette = Theme.palette
   var confirmForget by rememberSaveable { mutableStateOf(false) }
+  var page by rememberSaveable { mutableStateOf<Page?>(null) }
+  if (store.isConfigured) {
+    when (page) {
+      Page.Devices -> return DevicesScreen(store, onBack = { page = null })
+      Page.Requests -> return FeedRequestsScreen(store, onBack = { page = null })
+      null -> {}
+    }
+  }
   BackHandler(enabled = store.isConfigured) { store.showSettings = false }
   DisposableEffect(Unit) { onDispose { store.cancelPairing() } }
   LaunchedEffect(Unit) { store.checkConnection() }
@@ -123,19 +132,24 @@ fun SettingsScreen(store: Store) {
             me.device?.let { Labeled("This device", it) }
           }
         }
+        Section {
+          Opens("Signed-in devices") { page = Page.Devices }
+          Opens("Ask for a feed") { page = Page.Requests }
+        }
         ApproveSection(store)
         Toggles(store)
         PlaybackSection(store.playback)
         DownloadsSection(store.downloads)
         Section(
             footer =
-                "Removes the token and saved items. Revoke it on the server with `pressboxctl revoke`."
+                "Removes this device from the server, and what is saved here. If the server can't " +
+                    "be reached, sign this device out from another one."
         ) {
           OutlinedButton(
               onClick = { confirmForget = true },
               modifier = Modifier.padding(horizontal = 16.dp),
           ) {
-            Text("Forget this device", color = palette.error)
+            Text("Sign out", color = palette.error)
           }
         }
       } else {
@@ -151,18 +165,43 @@ fun SettingsScreen(store: Store) {
   if (confirmForget) {
     AlertDialog(
         onDismissRequest = { confirmForget = false },
-        title = { Text("Forget this device?") },
+        title = { Text("Sign out of this server?") },
         confirmButton = {
           TextButton(
               onClick = {
                 confirmForget = false
-                store.forget()
+                store.signOut()
               }
           ) {
-            Text("Forget", color = palette.error)
+            Text("Sign out", color = palette.error)
           }
         },
         dismissButton = { TextButton(onClick = { confirmForget = false }) { Text("Cancel") } },
+    )
+  }
+}
+
+/** What Settings opens about the server. */
+private enum class Page {
+  Devices,
+  Requests,
+}
+
+/** A row that opens a page. */
+@Composable
+private fun Opens(label: String, onClick: () -> Unit) {
+  Row(
+      Modifier.fillMaxWidth()
+          .clickable(role = Role.Button, onClick = onClick)
+          .heightIn(min = 48.dp)
+          .padding(horizontal = 16.dp, vertical = 12.dp),
+      verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(label, modifier = Modifier.weight(1f))
+    Icon(
+        Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+        contentDescription = null,
+        tint = Theme.palette.mutedText,
     )
   }
 }

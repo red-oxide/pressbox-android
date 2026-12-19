@@ -16,6 +16,7 @@ import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -213,6 +214,24 @@ class ScreensTest {
     server.failing = 503
     compose.onNodeWithText("Check now").performClick()
     see("Can't use the server")
+  }
+
+  @Test
+  fun devicesAndFeedRequests() {
+    server.modern = true
+    press("Settings")
+    compose.onNodeWithText("Signed-in devices").performClick()
+    see("old laptop")
+    see("This device")
+    draw("devices")
+    compose.onNodeWithText("Sign out").performClick()
+    see("Sign old laptop out?")
+    compose.onAllNodesWithText("Sign out").onLast().performClick()
+    until { server.changes.any { it == "DELETE /api/v1/devices/old%20laptop" } }
+    press("Back")
+    compose.onNodeWithText("Ask for a feed").performClick()
+    see("X Files")
+    draw("feed-requests")
   }
 
   @Test

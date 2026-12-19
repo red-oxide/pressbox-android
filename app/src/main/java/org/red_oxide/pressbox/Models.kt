@@ -30,6 +30,8 @@ data class Feed(
     val archived: Boolean? = null,
     /** The feed's artwork. */
     val image: String? = null,
+    /** For the server's copy of it (26.1 on). */
+    @SerialName("image_id") val imageId: String? = null,
     /** `podcast:medium`: `podcast`, `music`, `video`, ... */
     val medium: String? = null,
 ) {
@@ -66,6 +68,8 @@ data class Media(
     /** Seconds. */
     val duration: Int? = null,
     val image: String? = null,
+    /** For the server's copy of it (26.1 on). */
+    @SerialName("image_id") val imageId: String? = null,
     val season: Int? = null,
     val episode: Int? = null,
     /** The chapters file; read it through [ApiClient.chapters]. */
@@ -102,7 +106,7 @@ data class TranscriptFile(
 )
 
 /** Body of `PUT /api/v1/items/{id}/position`. */
-@Serializable data class Position(val position: Int)
+@Serializable data class Position(val position: Int, val at: Long? = null)
 
 /** `GET /api/v1/items/{id}/chapters`. */
 @Serializable data class Chapters(val chapters: List<Chapter>)
@@ -151,10 +155,40 @@ sealed interface NextPage {
 /** `GET /api/v1/queue`: the Up Next queue, in order. */
 @Serializable data class Queue(val items: List<Item>)
 
-/** Body for `PUT /api/v1/queue`: the whole queue, in order. */
-@Serializable data class QueueOrder(val ids: List<Long>)
+/**
+ * Body for `PUT /api/v1/queue`: the whole queue, in order. [at] is when the order was set, as for
+ * [Flag] and [Position]; `null` is now.
+ */
+@Serializable data class QueueOrder(val ids: List<Long>, val at: Long? = null)
 
-@Serializable data class Flag(val value: Boolean)
+@Serializable data class Flag(val value: Boolean, val at: Long? = null)
+
+/** What the server says when it refuses. */
+@Serializable data class ErrorBody(val error: String = "")
+
+/** A device signed in. */
+@Serializable
+data class Device(
+    val name: String,
+    val user: String,
+    val created: Long,
+    @SerialName("last_seen") val lastSeen: Long? = null,
+)
+
+@Serializable data class NewFeedRequest(val url: String)
+
+/** A feed someone asked for. It goes away once they follow it. */
+@Serializable
+data class FeedRequest(
+    val id: Long,
+    val user: String,
+    val url: String,
+    /** The feeds found at [url]. */
+    val feeds: List<Found>,
+    val requested: Long,
+) {
+  @Serializable data class Found(val url: String, val title: String? = null, val format: String)
+}
 
 @Serializable data class Updated(val updated: Int)
 

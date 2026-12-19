@@ -440,9 +440,10 @@ private fun ItemTile(store: Store, item: Item) {
   var showMenu by remember { mutableStateOf(false) }
   Box {
     Tile(
+        store = store,
         title = item.title,
         icon = if (item.isEpisode) Icons.Outlined.Headphones else Icons.Outlined.Newspaper,
-        image = store.artwork(item),
+        picture = store.artwork(item),
         detail = "${store.feedTitle(item.feedId)} · ${relative(item.published)}",
         unread = !item.read,
         emphasized = !item.read,

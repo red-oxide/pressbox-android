@@ -361,7 +361,10 @@ class Playback(private val context: Context, private val store: Store) {
             .setTitle(item.title)
             .setArtist(feed)
             .setAlbumTitle(feed)
-            .apply { store.artwork(item)?.let { setArtworkUri(Uri.parse(it)) } }
+            // Loaded by the service, which has the token for the server's (see [artworkLoader]).
+            .apply {
+              store.artwork(item)?.let { setArtworkUri(Uri.parse(it.copy ?: it.original)) }
+            }
             .setExtras(bundleOf(START to start, FEED to item.feedId, VIDEO to video))
             .build()
     return MediaItem.Builder()

@@ -71,6 +71,7 @@ class PlaybackService : MediaSessionService() {
         MediaSession.Builder(this, SkippingPlayer(player, playback))
             .setCallback(Resumption())
             .setMediaButtonPreferences(skipButtons())
+            .setBitmapLoader(artworkLoader(store, this))
             .build()
     playback.onSkipsChanged = { session?.setMediaButtonPreferences(skipButtons()) }
     playback.attach(player)

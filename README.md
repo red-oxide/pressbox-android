@@ -78,6 +78,11 @@ first. Afterwards, Undo is there for 6 seconds: nothing is sent until then.
 
 Settings also has:
 
+- **Signed-in devices**, with when each was last used, to sign one out (a lost
+  phone, say). Admins see everyone's. Needs pressbox 26.1.0.
+- **Ask for a feed**: feeds are declared on the server, so this takes a feed's
+  address or its site's, and whoever runs the server sees the request there. Needs
+  pressbox 26.1.0.
 - **Approve a device**, for pairing other clients from your phone. Admins can
   approve a device for another user.
 - **Require unlock**, which asks for your fingerprint, face or screen lock

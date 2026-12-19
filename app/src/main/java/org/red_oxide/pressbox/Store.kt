@@ -33,9 +33,8 @@ data class Undoable(val kind: Kind, val message: String, val id: UUID = UUID.ran
  * put back on Undo.
  */
 private class PendingMarkAll(
-    val source: Source,
-    /** Which kind of the list's items, as for item lists: `null` for both. */
-    val media: Boolean?,
+    /** What to mark read on the server: the list, from the newest item it showed. */
+    val list: MarkRead,
     /** The feeds as they were before. */
     val before: Map<String, Feed>,
     /** The items in the lists that were unread. */
@@ -133,12 +132,25 @@ class Store(
 
   private var isFlushing = false
 
+  /**
+   * Where to ask the server for changes from (see [sync]); `null` before the first load, or from a
+   * server that can't say.
+   */
+  private var since: String? = null
+  private var isSyncing = false
+
+  /** Something changed while it couldn't be asked for. */
+  private var syncAgain = false
+
   /** The episodes to play next, in order, as the server keeps them; `null` if it has no queue. */
   var queue by mutableStateOf<List<Item>?>(null)
     private set
 
   /** The newest unread items in any feed, for the widget. */
   private var latestUnread: List<Item> = emptyList()
+
+  /** [latestUnread] has been loaded since the app started. */
+  private var latestLoaded = false
 
   // Pairing in progress: the code to show the user.
   var pairCode by mutableStateOf<String?>(null)
@@ -211,6 +223,7 @@ class Store(
       items = snapshot.items.map(outbox::applyTo)
       articles = snapshot.articles.mapValues { outbox.applyTo(it.value) }
       queue = snapshot.queue?.map(outbox::applyTo)
+      since = snapshot.since
     }
     if (!isConfigured) showSettings = true
   }
@@ -277,7 +290,19 @@ class Store(
   fun feedTitle(id: String): String = feed(id)?.title ?: id
 
   /** An item's artwork: the episode's own, else its feed's. */
-  fun artwork(item: Item): String? = item.media?.image ?: feed(item.feedId)?.image
+  fun artwork(item: Item): Picture? =
+      picture(item.media?.imageId, item.media?.image) ?: feed(item.feedId)?.let { artwork(it) }
+
+  fun artwork(feed: Feed): Picture? = picture(feed.imageId, feed.image)
+
+  /** Where the server's copies of artwork are, before their id. */
+  val pictures: String?
+    get() = api.pictures
+
+  private fun picture(id: String?, image: String?): Picture? {
+    val copy = id?.let { pictures?.plus(it) }
+    return if (copy == null && image == null) null else Picture(copy, image)
+  }
 
   fun item(id: Long): Item? =
       items.firstOrNull { it.id == id } ?: articles[id] ?: queue?.firstOrNull { it.id == id }
@@ -404,7 +429,7 @@ class Store(
       while (true) {
         val change = outbox.changes.firstOrNull() ?: break
         try {
-          api.submit(change)
+          api.submit(change, at = outbox.time(change))
         } catch (e: CancellationException) {
           throw e
         } catch (e: Exception) {
@@ -418,7 +443,7 @@ class Store(
   }
 
   private fun saveCache() {
-    Cache.save(context, scope, Snapshot(feeds, items, articles, queue))
+    Cache.save(context, scope, Snapshot(feeds, items, articles, queue, since))
   }
 
   private fun launch(body: suspend () -> Unit) = scope.launch { body() }
@@ -437,10 +462,12 @@ class Store(
       commitMarkAll(thenReload = false)
       flushOutbox()
       run {
+        // Before the lists, so nothing in between is missed.
+        since = api.changes(null)?.next
         feeds = api.feeds()
         loadItems()
         loadQueue()
-        latestUnread = api.items(Source.All, unreadOnly = true, limit = 8).items
+        loadLatest()
         if (me == null) me = api.me()
         // Older servers don't have the endpoint; that's not an error.
         if (serverVersion == null) serverVersion = quietly { api.version() }
@@ -450,9 +477,158 @@ class Store(
     }
     updateUnread()
     saveCache()
+    syncDownloads()
+    if (prefetch) prefetchUnread()
+    if (syncAgain && since != null) sync(prefetch)
+  }
+
+  private suspend fun loadLatest() {
+    latestUnread = api.items(Source.All, unreadOnly = true, limit = LATEST).items
+    latestLoaded = true
+  }
+
+  private suspend fun syncDownloads() {
     quietly { api.unreadEpisodes(limit = 50) }
         ?.let { downloads.sync(it, playing = playback.item?.id, api = api) }
-    if (prefetch) prefetchUnread()
+  }
+
+  // Keeping up with the server: only what changed is asked for, when the server says something did
+  // (while the app is open) or when the app comes back.
+
+  /**
+   * Brings everything up to date with the server, without moving what is on screen. Loads
+   * everything instead if the server is too old (before 26.1) or can't tell what changed.
+   */
+  suspend fun sync(prefetch: Boolean = true) {
+    if (!isConfigured) return
+    // A list on its way may or may not have the changes, and a Mark all as read still waiting for
+    // its toast isn't on the server: it reloads once sent.
+    if (isSyncing || isLoading || pendingMarkAll != null) {
+      syncAgain = true
+      return
+    }
+    isSyncing = true
+    var all = false
+    try {
+      while (true) {
+        syncAgain = false
+        val start = since
+        if (start == null) {
+          all = true
+          break
+        }
+        flushOutbox()
+        var answered = false
+        run {
+          val changes = api.changes(start)
+          answered = true
+          if (changes == null || changes.reset) {
+            all = true
+          } else {
+            apply(changes, prefetch)
+            since = changes.next
+            if (changes.more) syncAgain = true
+          }
+        }
+        // Offline, say: try again later, not at once.
+        if (!answered || all || !syncAgain) break
+      }
+    } finally {
+      isSyncing = false
+    }
+    if (all) reload(prefetch) else saveCache()
+  }
+
+  private suspend fun apply(news: Changes, prefetch: Boolean) {
+    if (!latestLoaded) loadLatest()
+    // What was changed here and not sent yet is newer.
+    val changes =
+        news.copy(
+            items = news.items.map(outbox::applyTo),
+            queue = news.queue.takeIf { outbox.queue == null },
+        )
+    val known = changes.items.mapNotNull { item(it.id) }.associateBy { it.id }
+    val counts = changes.changeCounts { known[it] }
+    queue?.let { old ->
+      val new = changes.queueAfter(old) { item(it) }
+      if (new == null) loadQueue() else if (new != old) queue = new
+      playback.syncNext()
+    }
+    val whole = nextPage == null
+    items = changes.applyTo(items, whole) { isListed(it) }
+    latestUnread =
+        changes
+            .applyTo(latestUnread, whole = latestUnread.size < LATEST) { !it.read }
+            .filter { !it.read }
+            .take(LATEST)
+    for (new in changes.items) {
+      articles[new.id]?.let { articles = articles + (new.id to it.updated(new)) }
+      if (new.read && playback.item?.id != new.id) downloads.remove(new.id)
+    }
+    if (counts) feeds = api.feeds()
+    updateUnread()
+    if (changes.items.any { it.id !in known && !it.read }) {
+      syncDownloads()
+      if (prefetch) prefetchUnread()
+    }
+  }
+
+  /**
+   * Whether the list showing has this item, as [loadItems] asks the server for it. Which items
+   * match a search is for the server to say.
+   */
+  private fun isListed(item: Item): Boolean {
+    val source = source ?: return false
+    if (search != null || (media != null && media != item.isEpisode)) return false
+    val listed =
+        when (source) {
+          Source.All -> true
+          Source.Starred -> return item.starred
+          is Source.OfFeed -> item.feedId == source.id
+          is Source.Tagged -> feed(item.feedId)?.tags?.contains(source.tag) == true
+        }
+    return listed && (!unreadOnly || !item.read)
+  }
+
+  /**
+   * The app is back: what changed meanwhile, and a list of unread items without those read since,
+   * as when it is loaded.
+   */
+  suspend fun catchUp() {
+    if (since == null || lastContact == null) {
+      reload()
+      return
+    }
+    sync()
+    if (pendingMarkAll != null || !unreadOnly || search != null || source == Source.Starred) return
+    items = items.filter { !it.read }
+    // What is left may not fill the screen, so ask for the next page now.
+    if (items.isEmpty()) run { loadItems() } else loadMoreIfNeeded(items.size - 1)
+  }
+
+  /**
+   * Listens while the app is open, and syncs each time the server says something changed. Ends when
+   * cancelled, or at once with a server that can't say (before 26.1).
+   */
+  suspend fun followChanges() {
+    var failures = 0
+    while (isConfigured) {
+      var heard = false
+      try {
+        api.events().collect {
+          heard = true
+          sync()
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: ApiException.NotFound) {
+        return
+      } catch (_: Exception) {
+        // Offline, or the server is restarting: listen again in a while.
+      }
+      failures = if (heard) 0 else failures + 1
+      delay(minOf(60_000L, 1000L shl minOf(failures, 6)))
+    }
   }
 
   /** The result of a request whose failure has no one to tell, or `null`. */
@@ -472,10 +648,16 @@ class Store(
     commitMarkAll(thenReload = false)
     loads += 1
     val load = loads
+    val before = since
     val page = api.items(source, unreadOnly, search, media)
     if (load != loads) return
     items = page.items.map(outbox::applyTo)
     nextPage = page.next
+    // Changes merged into the old list meanwhile may be missing from this one: ask for them again.
+    if (since != before) {
+      since = before
+      launch { sync() }
+    }
   }
 
   /** The queue as the server has it, unless a change to it here is still to be sent. */
@@ -652,7 +834,10 @@ class Store(
       item.feedId in marked && (media == null || media == item.isEpisode)
     }
     val unread = items.filter { !it.read && affected(it) }.map { it.id }.toSet()
-    pendingMarkAll = PendingMarkAll(source, media, marked, unread, queue, latestUnread)
+    // Not from a search, which isn't what is marked.
+    val newest = if (search == null) items.firstOrNull()?.id else null
+    val list = MarkRead(source, media, from = newest)
+    pendingMarkAll = PendingMarkAll(list, marked, unread, queue, latestUnread)
     feeds = feeds.map { if (it.id in marked) it.allRead(media) else it }
     items = items.map { if (it.id in unread) it.copy(read = true) else it }
     articles = articles.mapValues { (id, item) ->
@@ -675,19 +860,7 @@ class Store(
     val pending = pendingMarkAll ?: return
     pendingMarkAll = null
     if (undoable?.kind == Undoable.Kind.MarkAll) hideUndo()
-    scope
-        .async {
-          run {
-            if (pending.media != null) {
-              // Only news, or only episodes: the list's own filters, in one request.
-              api.markRead(MarkRead(pending.source, pending.media))
-            } else {
-              // Feed by feed, which servers without items/read-all have too.
-              for (id in pending.before.keys) api.markFeedRead(id)
-            }
-          }
-        }
-        .await()
+    scope.async { run { api.markRead(pending.list) } }.await()
     if (thenReload) reload()
   }
 
@@ -888,7 +1061,15 @@ class Store(
         throw e
       } catch (e: Exception) {
         pairCode = null
-        pairStatus = e.message ?: e.toString()
+        pairStatus =
+            listOfNotNull(
+                    e.message ?: e.toString(),
+                    // Pairing is turned off.
+                    ("Whoever runs it can add this device with `pressboxctl add-device`; enter " +
+                            "the token they give you below.")
+                        .takeIf { e is ApiException.Refused && e.code == 403 },
+                )
+                .joinToString(" ")
       }
     }
   }
@@ -926,6 +1107,28 @@ class Store(
     return result
   }
 
+  // Devices and feed requests, for Settings. These fail with an exception to show there.
+
+  suspend fun devices(): List<Device> = api.devices()
+
+  suspend fun removeDevice(device: Device) = api.removeDevice(device.name)
+
+  suspend fun feedRequests(): List<FeedRequest> = api.feedRequests()
+
+  suspend fun requestFeed(address: String): FeedRequest = api.requestFeed(address)
+
+  suspend fun removeFeedRequest(request: FeedRequest) = api.removeFeedRequest(request.id)
+
+  /**
+   * Signs out: the server forgets this device's token, if it can be reached, and the app forgets
+   * everything.
+   */
+  fun signOut() {
+    val api = api
+    forget()
+    launch { quietly { api.signOut() } }
+  }
+
   fun forget() {
     playback.discard()
     hideUndo()
@@ -941,6 +1144,8 @@ class Store(
     articles = emptyMap()
     queue = null
     latestUnread = emptyList()
+    latestLoaded = false
+    since = null
     outbox = Outbox()
     source = null
     selectedItem = null
@@ -1036,5 +1241,8 @@ class Store(
   companion object {
     /** How long the Undo toast stays. */
     const val UNDO_MS = 6000L
+
+    /** How many of the newest unread items the widget can show. */
+    private const val LATEST = 8
   }
 }

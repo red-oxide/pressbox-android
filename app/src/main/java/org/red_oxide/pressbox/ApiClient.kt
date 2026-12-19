@@ -7,6 +7,12 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.serializer
@@ -30,6 +36,10 @@ sealed class ApiException(message: String) : Exception(message) {
 
   class NotFound : ApiException("Not found. The code may be wrong or expired.")
 
+  /** Refused, with the server's own reason, as in "pairing is turned off on this server". */
+  class Refused(val code: Int, reason: String) :
+      ApiException(reason.replaceFirstChar { it.uppercase() }.trimEnd('.') + ".")
+
   class Status(val code: Int) : ApiException("The server returned HTTP $code.")
 }
 
@@ -47,6 +57,18 @@ class ApiClient(private val server: String, private val token: String?) {
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .callTimeout(30, TimeUnit.SECONDS)
+            .build()
+
+    /** For events: no limit on the whole call, and something arrives every 25 seconds. */
+    private val listening: OkHttpClient =
+        http.newBuilder().callTimeout(0, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build()
+
+    /** The server may have to fetch something first. */
+    private val patient: OkHttpClient =
+        http
+            .newBuilder()
+            .callTimeout(60, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
             .build()
 
     private val jsonType = "application/json".toMediaType()
@@ -78,27 +100,45 @@ class ApiClient(private val server: String, private val token: String?) {
     return builder.build()
   }
 
-  /** Sends a request and returns the body and HTTP status. */
-  private suspend fun raw(
+  /** Where the server's copies of artwork are, before their id; `null` without a server. */
+  val pictures: String?
+    get() =
+        try {
+          url("/api/v1/images/").toString()
+        } catch (_: ApiException) {
+          null
+        }
+
+  private fun request(
       method: String,
       path: String,
       query: List<Pair<String, String>> = emptyList(),
       body: String? = null,
-  ): Pair<String, Int> {
+  ): Request {
     val requestBody: RequestBody? =
         when {
           body != null -> body.toRequestBody(jsonType)
           method == "POST" || method == "PUT" -> ByteArray(0).toRequestBody(null)
           else -> null
         }
-    val request =
-        Request.Builder()
-            .url(url(path, query))
-            .method(method, requestBody)
-            .apply { if (!token.isNullOrEmpty()) header("Authorization", "Bearer $token") }
-            .build()
+    return Request.Builder()
+        .url(url(path, query))
+        .method(method, requestBody)
+        .apply { if (!token.isNullOrEmpty()) header("Authorization", "Bearer $token") }
+        .build()
+  }
+
+  /** Sends a request and returns the body and HTTP status. */
+  private suspend fun raw(
+      method: String,
+      path: String,
+      query: List<Pair<String, String>> = emptyList(),
+      body: String? = null,
+      client: OkHttpClient = http,
+  ): Pair<String, Int> {
+    val request = request(method, path, query, body)
     return withContext(Dispatchers.IO) {
-      http.newCall(request).execute().use { response ->
+      client.newCall(request).execute().use { response ->
         response.body.string() to response.code
       }
     }
@@ -109,14 +149,27 @@ class ApiClient(private val server: String, private val token: String?) {
       path: String,
       query: List<Pair<String, String>> = emptyList(),
       body: String? = null,
+      client: OkHttpClient = http,
   ): String {
-    val (data, status) = raw(method, path, query, body)
-    return when (status) {
-      in 200..299 -> data
-      401 -> throw ApiException.Unauthorized()
-      403 -> throw ApiException.Forbidden()
-      404 -> throw ApiException.NotFound()
-      else -> throw ApiException.Status(status)
+    val (data, status) = raw(method, path, query, body, client)
+    if (status !in 200..299) throw failure(status, data)
+    return data
+  }
+
+  /** The exception for an answer that isn't a success. */
+  private fun failure(status: Int, body: String): ApiException {
+    val reason =
+        try {
+          decode<ErrorBody>(body).error
+        } catch (_: Exception) {
+          ""
+        }
+    return when {
+      status == 401 -> ApiException.Unauthorized()
+      status == 404 -> ApiException.NotFound()
+      status in 400..499 && reason.isNotBlank() -> ApiException.Refused(status, reason)
+      status == 403 -> ApiException.Forbidden()
+      else -> ApiException.Status(status)
     }
   }
 
@@ -164,17 +217,20 @@ class ApiClient(private val server: String, private val token: String?) {
 
   suspend fun item(id: Long): Item = decode(send("GET", "/api/v1/items/$id"))
 
-  suspend fun setRead(id: Long, value: Boolean) {
-    send("PUT", "/api/v1/items/$id/read", body = encode(Flag(value)))
+  // `at` is when the change was made, in Unix seconds, if that was a while ago: the server then
+  // leaves anything newer from another device alone.
+
+  suspend fun setRead(id: Long, value: Boolean, at: Long? = null) {
+    send("PUT", "/api/v1/items/$id/read", body = encode(Flag(value, at)))
   }
 
-  suspend fun setStarred(id: Long, value: Boolean) {
-    send("PUT", "/api/v1/items/$id/starred", body = encode(Flag(value)))
+  suspend fun setStarred(id: Long, value: Boolean, at: Long? = null) {
+    send("PUT", "/api/v1/items/$id/starred", body = encode(Flag(value, at)))
   }
 
   /** Saves where playback of an item's media stopped, in seconds. */
-  suspend fun setPosition(id: Long, position: Int) {
-    send("PUT", "/api/v1/items/$id/position", body = encode(Position(position)))
+  suspend fun setPosition(id: Long, position: Int, at: Long? = null) {
+    send("PUT", "/api/v1/items/$id/position", body = encode(Position(position, at)))
   }
 
   /** An item's chapters; none if it has no chapters file. */
@@ -202,23 +258,98 @@ class ApiClient(private val server: String, private val token: String?) {
       }
 
   /** Replaces the Up Next queue with [ids], in order; returns what the server kept. */
-  suspend fun setQueue(ids: List<Long>): List<Item> =
-      decode<Queue>(send("PUT", "/api/v1/queue", body = encode(QueueOrder(ids)))).items
-
-  suspend fun markFeedRead(feed: String): Int =
-      decode<Updated>(send("POST", "/api/v1/feeds/${pathSegment(feed)}/read-all")).updated
+  suspend fun setQueue(ids: List<Long>, at: Long? = null): List<Item> =
+      decode<Queue>(send("PUT", "/api/v1/queue", body = encode(QueueOrder(ids, at)))).items
 
   /** Marks every unread item a list shows read, in one request however many pages it has. */
   suspend fun markRead(list: MarkRead): Int =
       decode<Updated>(send("POST", "/api/v1/items/read-all", body = encode(list))).updated
 
-  suspend fun submit(change: Change) {
+  /** Sends a change, made at [at] (Unix seconds) if not just now. */
+  suspend fun submit(change: Change, at: Long? = null) {
     when (change) {
-      is Change.Read -> setRead(change.id, change.value)
-      is Change.Starred -> setStarred(change.id, change.value)
-      is Change.Position -> setPosition(change.id, change.seconds)
-      is Change.Queue -> setQueue(change.ids)
+      is Change.Read -> setRead(change.id, change.value, at)
+      is Change.Starred -> setStarred(change.id, change.value, at)
+      is Change.Position -> setPosition(change.id, change.seconds, at)
+      is Change.Queue -> setQueue(change.ids, at)
     }
+  }
+
+  /**
+   * What changed since [since], the `next` of an earlier answer; without it, only where to start
+   * from. `null` from servers before 26.1.
+   */
+  suspend fun changes(since: String?): Changes? =
+      try {
+        decode<Changes>(send("GET", "/api/v1/changes", listOfNotNull(since?.let { "since" to it })))
+      } catch (_: ApiException.NotFound) {
+        null
+      }
+
+  /**
+   * Something each time the server says something changed, for as long as the connection lasts.
+   * Fails with [ApiException.NotFound] on servers before 26.1.
+   */
+  fun events(): Flow<Unit> =
+      callbackFlow {
+            val call = listening.newCall(request("GET", "/api/v1/events"))
+            launch(Dispatchers.IO) {
+              try {
+                call.execute().use { response ->
+                  if (response.code != 200) throw failure(response.code, "")
+                  val lines = response.body.source()
+                  while (true) {
+                    val line = lines.readUtf8Line() ?: break
+                    // Each event has one line of data. What it says is of no use here: the changes
+                    // themselves are asked for.
+                    if (line.startsWith("data:")) trySend(Unit)
+                  }
+                }
+                close()
+              } catch (e: Exception) {
+                close(e)
+              }
+            }
+            awaitClose { call.cancel() }
+          }
+          .buffer(Channel.CONFLATED)
+
+  // Devices
+
+  /**
+   * The devices signed in: everyone's for an admin. Fails with [ApiException.NotFound] on servers
+   * before 26.1, as [feedRequests] does.
+   */
+  suspend fun devices(): List<Device> = decode(send("GET", "/api/v1/devices"))
+
+  /** Signs another device out. */
+  suspend fun removeDevice(name: String) {
+    send("DELETE", "/api/v1/devices/${pathSegment(name)}")
+  }
+
+  /** Signs this device out: its token stops working. */
+  suspend fun signOut() {
+    send("DELETE", "/api/v1/me")
+  }
+
+  // Feed requests
+
+  /** The feeds asked for and not followed yet: everyone's for an admin. */
+  suspend fun feedRequests(): List<FeedRequest> = decode(send("GET", "/api/v1/feed-requests"))
+
+  /** Asks for the feeds at [address], a feed's or its site's, which the server looks for first. */
+  suspend fun requestFeed(address: String): FeedRequest =
+      decode(
+          send(
+              "POST",
+              "/api/v1/feed-requests",
+              body = encode(NewFeedRequest(address)),
+              client = patient,
+          )
+      )
+
+  suspend fun removeFeedRequest(id: Long) {
+    send("DELETE", "/api/v1/feed-requests/$id")
   }
 
   suspend fun refresh() {
@@ -240,8 +371,7 @@ class ApiClient(private val server: String, private val token: String?) {
     return when (status) {
       200 -> decode(data)
       202 -> null
-      404 -> throw ApiException.NotFound()
-      else -> throw ApiException.Status(status)
+      else -> throw failure(status, data)
     }
   }
 
