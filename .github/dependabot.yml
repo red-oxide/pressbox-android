@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+# SPDX-License-Identifier: GPL-3.0-only
+
+version: 2
+updates:
+  # Actions are pinned to commits, so a moved tag can't change what CI runs;
+  # this keeps the pins and the version comments beside them up to date. The
+  # cooldown leaves time for a hijacked release to be noticed.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore"
+    groups:
+      actions:
+        patterns: ["*"]
